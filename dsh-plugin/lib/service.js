@@ -383,7 +383,14 @@ export class ShengjiService {
       }
     } catch { /* counts stay at zero when the library cannot be read */ }
     const issues = [];
-    if (this.report && Array.isArray(this.report.issues)) issues.push(...this.report.issues);
+    if (this.report && Array.isArray(this.report.issues)) {
+      for (const issue of this.report.issues) {
+        // Library scan issues are read fresh below (store.list() just ran).
+        if (issue && issue.step === 'library') continue;
+        issues.push(issue);
+      }
+    }
+    for (const issue of this.store.issues ?? []) issues.push(issue);
     if (this.vaultIssue) issues.push({ code: String(this.vaultIssue), message: 'Vault not found: ' + this.vaultPath });
     if (this.indexIssue) issues.push(this.indexIssue);
     return {
@@ -695,8 +702,17 @@ export class ShengjiService {
 
   async #reconcileCore() {
     const report = await reconcileVault(this.vaultPath, { now: this.now });
-    this.report = report;
-    return report;
+    this.report = this.#reportWithLibraryIssues(report);
+    return this.report;
+  }
+
+  /** Reconcile report with the latest per-record library read issues. */
+  #reportWithLibraryIssues(report) {
+    const base = report && typeof report === 'object' ? report : {};
+    const existing = Array.isArray(base.issues) ? base.issues : [];
+    const issues = existing.filter((issue) => !issue || issue.step !== 'library');
+    for (const issue of this.store.issues ?? []) issues.push(issue);
+    return { ...base, issues };
   }
 
   /** Single-flight reconcile of the inbox/library; also refreshes the index and kicks the queue. */
@@ -711,7 +727,8 @@ export class ShengjiService {
           // #reloadIndex already recorded the index issue; reconcile still succeeds.
         }
         await this.queue.kick();
-        return report;
+        this.report = this.#reportWithLibraryIssues(report);
+        return this.report;
       } finally {
         this.#flight = null;
       }

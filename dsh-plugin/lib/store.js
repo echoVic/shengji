@@ -50,6 +50,18 @@ export class RecordStore {
     this.epochs = new Map();
     /** @type {Map<string, Promise<void>>} promise chain per record id */
     this.locks = new Map();
+    /** Per-record read issues from the most recent library scan. */
+    this.issues = [];
+  }
+
+  #recordIssue(id, error) {
+    const code = error && typeof error.code === 'string' && error.code.length > 0
+      ? error.code
+      : error instanceof SyntaxError ? 'LIBRARY_INVALID_JSON' : 'record_unreadable';
+    const message = error && typeof error.message === 'string' && error.message.length > 0
+      ? error.message
+      : 'Record could not be read.';
+    return { id, step: 'library', code, message };
   }
 
   /** Process-local epoch for a record. Starts at 0 and increments on delete. */
@@ -61,10 +73,16 @@ export class RecordStore {
   async listIds() {
     const ids = await listRecordIds(this.vaultPath);
     const out = [];
+    const issues = [];
     for (const id of ids) {
-      const paths = recordPaths(this.vaultPath, id);
-      if (await exists(paths.libraryPath)) out.push(id);
+      try {
+        const paths = recordPaths(this.vaultPath, id);
+        if (await exists(paths.libraryPath)) out.push(id);
+      } catch (error) {
+        issues.push(this.#recordIssue(id, error));
+      }
     }
+    this.issues = issues;
     return out;
   }
 
@@ -78,12 +96,18 @@ export class RecordStore {
 
   /** All libraries, createdAt descending (id descending as tie-breaker). */
   async list() {
-    const ids = await this.listIds();
+    const ids = await listRecordIds(this.vaultPath);
     const docs = [];
+    const issues = [];
     for (const id of ids) {
-      const doc = await this.read(id);
-      if (doc !== null) docs.push(doc);
+      try {
+        const doc = await this.read(id);
+        if (doc !== null) docs.push(doc);
+      } catch (error) {
+        issues.push(this.#recordIssue(id, error));
+      }
     }
+    this.issues = issues;
     docs.sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id));
     return docs;
   }
@@ -248,10 +272,16 @@ export class RecordStore {
   async allDetails() {
     const ids = await this.listIds();
     const out = [];
+    const issues = [...this.issues];
     for (const id of ids) {
-      const value = await this.detail(id);
-      if (value !== null) out.push(value);
+      try {
+        const value = await this.detail(id);
+        if (value !== null) out.push(value);
+      } catch (error) {
+        issues.push(this.#recordIssue(id, error));
+      }
     }
+    this.issues = issues;
     return out;
   }
 

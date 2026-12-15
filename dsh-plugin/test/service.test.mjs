@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ShengjiService } from '../lib/service.js';
@@ -9,7 +9,7 @@ import { RecordStore } from '../lib/store.js';
 import { ProcessingQueue } from '../lib/queue.js';
 import { createTextNote } from '../lib/intake.js';
 import { writeSettings, readSettings, DEFAULT_SETTINGS } from '../lib/settings.js';
-import { makeVaultTree, seedInboxAudio, fakeSpeechService, waitUntil } from './helpers/fixtures.mjs';
+import { makeVaultTree, seedInboxAudio, seedAudioRecord, seedTextRecord, fakeSpeechService, waitUntil } from './helpers/fixtures.mjs';
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -119,5 +119,34 @@ test('watch: false does not install a watcher', async (t) => {
   const note = await createTextNote(vault, '没有 watcher', { now: () => new Date('2026-12-15T12:00:00.000Z') });
   await sleep(80);
   assert.equal(await s.store.read(note.id), null);
+  await s.stop();
+});
+
+test('a corrupt or newer-schema library record does not brick start/list/status/detail', async (t) => {
+  const vault = await makeVaultTree(t);
+  const good = await seedTextRecord(vault, { manifest: { id: 'r-1797325812000-aaa00001' } });
+  const corrupt = await seedAudioRecord(vault, {
+    durationMs: 1000,
+    manifest: { id: 'r-1797325512000-bbb00002' },
+  });
+  await writeFile(join(vault, 'library', corrupt.id, 'library.json'), '{ not json');
+  const future = await seedAudioRecord(vault, {
+    durationMs: 1000,
+    manifest: { id: 'r-1797325512000-ccc00003' },
+  });
+  await writeFile(
+    join(vault, 'library', future.id, 'library.json'),
+    JSON.stringify({ ...future.library, schemaVersion: 2 }),
+  );
+
+  const s = new ShengjiService({ vaultPath: vault, watch: false, speechToText: () => fakeSpeechService() });
+  await s.start(); // must resolve despite the unreadable records
+  const listed = await s.list({});
+  assert.deepEqual(listed.items.map((item) => item.id), [good.id]);
+  const status = await s.status();
+  assert.ok(status.issues.some((issue) => issue.id === corrupt.id && issue.step === 'library'));
+  assert.ok(status.issues.some((issue) => issue.id === future.id && issue.code === 'UNSUPPORTED_SCHEMA'));
+  assert.equal((await s.detail(good.id)).library.id, good.id);
+  assert.ok((s.report?.issues ?? []).some((issue) => issue.id === corrupt.id));
   await s.stop();
 });

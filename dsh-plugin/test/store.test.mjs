@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
-import { mkdir, readdir } from 'node:fs/promises';
+import { mkdir, readdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { RecordStore } from '../lib/store.js';
 import {
@@ -158,6 +158,35 @@ test('revisions and derived docs: scanning, validation, no overwrite, detail/all
 
   assert.equal((await store.allDetails()).length, 2);
   assert.equal(await store.detail('r-1797325512000-00000000'), null);
+});
+
+test('one unreadable record is skipped and reported instead of failing the whole scan', async (t) => {
+  const vault = await makeVaultTree(t);
+  const good = await seedTextRecord(vault, { manifest: { id: 'r-1797325812000-aaa00001' } });
+  const corrupt = await seedAudioRecord(vault, {
+    durationMs: 1000,
+    manifest: { id: 'r-1797325512000-bbb00002' },
+  });
+  await writeFile(join(vault, 'library', corrupt.id, 'library.json'), '{ not json');
+  const future = await seedAudioRecord(vault, {
+    durationMs: 1000,
+    manifest: { id: 'r-1797325512000-ccc00003' },
+  });
+  await writeFile(
+    join(vault, 'library', future.id, 'library.json'),
+    JSON.stringify({ ...future.library, schemaVersion: 2 }),
+  );
+
+  const store = new RecordStore(vault);
+  const list = await store.list();
+  assert.deepEqual(list.map((doc) => doc.id), [good.id]);
+  assert.ok(store.issues.some((issue) => issue.id === corrupt.id && issue.step === 'library'));
+  assert.ok(store.issues.some((issue) => issue.id === future.id && issue.code === 'UNSUPPORTED_SCHEMA'));
+  assert.equal((await store.detail(good.id)).library.id, good.id);
+  assert.deepEqual((await store.allDetails()).map((detail) => detail.library.id), [good.id]);
+  assert.ok(store.issues.some((issue) => issue.id === corrupt.id));
+  const ids = await store.listIds();
+  assert.ok(ids.includes(good.id));
 });
 
 test('delete on name collision uses a -<ms> suffix in .trash', async (t) => {

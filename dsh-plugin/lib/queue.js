@@ -84,20 +84,29 @@ export class ProcessingQueue {
   /** Recover interrupted states, then kick the queue to resume work. */
   async start() {
     this.#stopped = false;
-    const libs = await this.store.list();
+    let libs = [];
+    try {
+      libs = await this.store.list();
+    } catch (error) {
+      this.#logFailure({ step: 'queue', code: codeOf(error, 'list_failed') });
+    }
     for (const lib of libs) {
-      if (lib.processing.state === 'transcribing') {
-        await this.store.update(lib.id, (d) => {
-          if (d.processing.state !== 'transcribing') return false;
-          d.processing = { state: 'queued', error: null };
-          return d;
-        });
-      } else if (lib.processing.state === 'analyzing') {
-        await this.store.update(lib.id, (d) => {
-          if (d.processing.state !== 'analyzing') return false;
-          d.processing = { state: 'transcribed', error: null };
-          return d;
-        });
+      try {
+        if (lib.processing.state === 'transcribing') {
+          await this.store.update(lib.id, (d) => {
+            if (d.processing.state !== 'transcribing') return false;
+            d.processing = { state: 'queued', error: null };
+            return d;
+          });
+        } else if (lib.processing.state === 'analyzing') {
+          await this.store.update(lib.id, (d) => {
+            if (d.processing.state !== 'analyzing') return false;
+            d.processing = { state: 'transcribed', error: null };
+            return d;
+          });
+        }
+      } catch (error) {
+        this.#logFailure({ id: lib.id, step: 'queue', code: codeOf(error, 'recover_failed') });
       }
     }
     await this.kick();
