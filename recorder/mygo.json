@@ -1,0 +1,13 @@
+{
+  "name": "声记",
+  "slug": "shengji-recorder",
+  "identifier": "com.shengji.recorder",
+  "version": "0.1.0",
+  "out": "build",
+  "macos": {
+    "minimumSystemVersion": "13.0",
+    "infoPlist": {
+      "NSMicrophoneUsageDescription": "声记只在你主动开始录音时使用麦克风，用于录制会议和灵感。"
+    }
+  }
+}
