@@ -9,7 +9,8 @@ import { RecordStore } from '../lib/store.js';
 import { ProcessingQueue } from '../lib/queue.js';
 import { createTextNote } from '../lib/intake.js';
 import { writeSettings, readSettings, DEFAULT_SETTINGS } from '../lib/settings.js';
-import { makeVaultTree, seedInboxAudio, seedAudioRecord, seedTextRecord, fakeSpeechService, waitUntil } from './helpers/fixtures.mjs';
+import { makeVaultTree, seedInboxAudio, seedAudioRecord, seedTextRecord, fakeSpeechService, ideaResult, meetingResult, deferred, waitUntil } from './helpers/fixtures.mjs';
+import { fakeTextLlm } from './helpers/fake-llm.mjs';
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -148,5 +149,70 @@ test('a corrupt or newer-schema library record does not brick start/list/status/
   assert.ok(status.issues.some((issue) => issue.id === future.id && issue.code === 'UNSUPPORTED_SCHEMA'));
   assert.equal((await s.detail(good.id)).library.id, good.id);
   assert.ok((s.report?.issues ?? []).some((issue) => issue.id === corrupt.id));
+  await s.stop();
+});
+
+test('setKind during an in-flight analysis forces an idea-template re-analysis and a new revision', async (t) => {
+  const textMeetingResult = () => {
+    const base = meetingResult();
+    return {
+      ...base,
+      chapters: [],
+      decisions: base.decisions.map((item) => ({ ...item, atMs: null })),
+      actionItems: base.actionItems.map((item) => ({ ...item, atMs: null })),
+      openQuestions: base.openQuestions.map((item) => ({ ...item, atMs: null })),
+      risks: base.risks.map((item) => ({ ...item, atMs: null })),
+      highlights: base.highlights.map((item) => ({ ...item, atMs: null })),
+    };
+  };
+  const textIdeaResult = () => {
+    const base = ideaResult();
+    return { ...base, quotes: base.quotes.map((item) => ({ ...item, startMs: null })) };
+  };
+  const vault = await makeVaultTree(t);
+  const seeded = await seedTextRecord(vault, { library: { kind: 'meeting' } });
+  const id = seeded.id;
+  let llm = fakeTextLlm(JSON.stringify(textMeetingResult()));
+  const s = new ShengjiService({
+    vaultPath: vault, watch: false, llm: () => llm,
+    agentDefaultModel: () => ({ currentSelection: () => ({ provider: 'deepseek-official', model: 'deepseek-chat' }) }),
+  });
+  await s.start();
+  await s.queue.idle();
+  assert.equal((await s.store.read(id)).processing.state, 'transcribed');
+
+  await s.requestAnalyze(id, { consent: true });
+  await waitUntil(async () => (await s.store.read(id)).processing.state === 'ready');
+  assert.equal((await s.store.read(id)).current.analysis, 1);
+  assert.equal((await s.store.readAnalysis(id)).template, 'meeting');
+
+  const gate = deferred();
+  const firstLlm = {
+    requests: [],
+    stream(request) {
+      this.requests.push(request);
+      return (async function* () {
+        await gate.promise;
+        yield { type: 'text-delta', text: JSON.stringify(textMeetingResult()) };
+        yield { type: 'finish', reason: { kind: 'stop' } };
+      })();
+    },
+  };
+  llm = firstLlm;
+  await s.requestAnalyze(id, { consent: true });
+  await waitUntil(() => firstLlm.requests.length === 1);
+
+  llm = fakeTextLlm(JSON.stringify(textIdeaResult()));
+  const outcome = await s.setKind(id, 'idea', { consent: true });
+  assert.deepEqual(outcome, { queued: true });
+  gate.resolve();
+  await waitUntil(async () => {
+    const lib = await s.store.read(id);
+    return lib.processing.state === 'ready' && lib.current.analysis === 3;
+  });
+  const final = await s.store.read(id);
+  assert.equal(final.kind, 'idea');
+  assert.equal((await s.store.readAnalysis(id)).template, 'idea');
+  assert.equal((await s.store.readAnalysis(id, 2)).template, 'meeting');
   await s.stop();
 });

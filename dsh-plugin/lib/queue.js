@@ -316,7 +316,9 @@ export class ProcessingQueue {
         const notified = await this.#notifyChanged(id, undefined);
         if (!notified || this.#stopped) return;
       } else {
-        await this.#setIntent(id, 'transcribe');
+        // A first transcription needs no intent: queued + no transcript is
+        // already unambiguous. Retranscription stores its intent in
+        // requestTranscribe, so a restart still knows to overwrite the old one.
         this.#enqueue(id, 'transcribe');
         return;
       }

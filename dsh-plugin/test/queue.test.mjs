@@ -869,3 +869,32 @@ test('restart resumes queued and interrupted retranscription even when an old tr
     await restarted.queue.stop();
   }
 });
+
+test('requestAnalyze while an analysis is running queues a follow-up run instead of coalescing it away', async (t) => {
+  const h = await queueHarness(t);
+  await h.queue.kick();
+  await h.queue.idle();
+  assert.equal((await h.store.read(h.id)).processing.state, 'transcribed');
+
+  const gate = deferred();
+  const firstLlm = hangingLlm(gate.promise);
+  h.state.llm = firstLlm;
+  const first = h.queue.requestAnalyze(h.id);
+  await waitUntil(() => firstLlm.requests.length === 1);
+  await waitState(h.store, h.id, 'analyzing');
+
+  const secondLlm = fakeTextLlm(JSON.stringify(meetingResult({ titleSuggestion: '第二次整理' })));
+  h.state.llm = secondLlm;
+  let accepted = false;
+  const second = h.queue.requestAnalyze(h.id, { onAccepted: () => { accepted = true; } });
+  await waitUntil(() => accepted);
+  assert.equal(secondLlm.requests.length, 0, 'the follow-up waits behind the active job');
+  gate.resolve();
+  await Promise.all([first, second]);
+  await h.queue.idle();
+  assert.equal(firstLlm.requests.length, 1);
+  assert.equal(secondLlm.requests.length, 1);
+  const lib = await h.store.read(h.id);
+  assert.equal(lib.processing.state, 'ready');
+  assert.equal(lib.current.analysis, 2);
+});
