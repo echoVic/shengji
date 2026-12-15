@@ -550,3 +550,33 @@ func TestNewSequenceReaderRejectsEmptyPlayback(t *testing.T) {
 		t.Error("NewSequenceReader(empty Playback) = nil error, want error")
 	}
 }
+
+func TestPlaybackForRejectsUnsupportedManifestSchema(t *testing.T) {
+	at := time.Date(2026, 1, 2, 7, 4, 0, 0, time.UTC)
+	const id = "r-future-schema"
+	for _, source := range []Source{SourceInbox, SourceLibrary} {
+		t.Run(string(source), func(t *testing.T) {
+			root := t.TempDir()
+			if err := vault.EnsureLayout(root); err != nil {
+				t.Fatalf("EnsureLayout: %v", err)
+			}
+			var base string
+			if source == SourceInbox {
+				base = filepath.Join(vault.InboxDir(root), id)
+			} else {
+				base = filepath.Join(vault.LibraryDir(root), id, "source")
+			}
+			m := seedAudioEntry(t, base, id, at, testPCM(1000), 15000)
+			m.SchemaVersion = 2
+			writeHistoryJSON(t, filepath.Join(base, "manifest.json"), m)
+
+			_, err := PlaybackFor(root, Row{ID: id, Source: source})
+			if err == nil {
+				t.Fatal("PlaybackFor = nil error, want unsupported schema error")
+			}
+			if !errors.Is(err, vault.ErrUnsupportedSchema) {
+				t.Errorf("PlaybackFor error = %v, want errors.Is(err, vault.ErrUnsupportedSchema)", err)
+			}
+		})
+	}
+}

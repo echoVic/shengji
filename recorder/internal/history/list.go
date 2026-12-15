@@ -268,6 +268,12 @@ func readManifest(path string) (vault.Manifest, error) {
 	if err := json.Unmarshal(raw, &m); err != nil {
 		return vault.Manifest{}, fmt.Errorf("history: decode manifest %s: %w", path, err)
 	}
+	if m.SchemaVersion != vault.SchemaVersion {
+		if m.SchemaVersion > vault.SchemaVersion {
+			return vault.Manifest{}, fmt.Errorf("history: manifest %s: schemaVersion %d: %w", path, m.SchemaVersion, vault.ErrUnsupportedSchema)
+		}
+		return vault.Manifest{}, fmt.Errorf("history: manifest %s: schemaVersion %d, want %d", path, m.SchemaVersion, vault.SchemaVersion)
+	}
 	return m, nil
 }
 

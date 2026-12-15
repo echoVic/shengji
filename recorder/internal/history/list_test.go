@@ -671,3 +671,33 @@ func TestStatusLabel(t *testing.T) {
 		}
 	}
 }
+
+func TestListSkipsUnsupportedManifestSchema(t *testing.T) {
+	root := t.TempDir()
+	at := time.Date(2026, 1, 2, 7, 4, 0, 0, time.UTC)
+
+	inboxFuture := testAudioManifest("i-future-schema", vault.KindMeeting, at, 1000, false)
+	inboxFuture.SchemaVersion = 2
+	seedInboxManifest(t, root, inboxFuture)
+	seedInboxManifest(t, root, testAudioManifest("i-v1", vault.KindMeeting, at.Add(time.Minute), 1000, false))
+
+	libFuture := testAudioManifest("l-future-schema", vault.KindMeeting, at, 1000, false)
+	libFuture.SchemaVersion = 2
+	seedLibraryManifest(t, root, libFuture, testLibraryDoc("未来版本的标题", "ready"))
+	seedLibraryManifest(t, root, testAudioManifest("l-v1", vault.KindMeeting, at.Add(2*time.Minute), 1000, false), testLibraryDoc("", "ready"))
+
+	rows, err := List(root)
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if len(rows) != 2 {
+		t.Fatalf("len(rows) = %d, want 2 v1 rows: %+v", len(rows), rows)
+	}
+	for _, row := range rows {
+		if row.ID == "i-future-schema" || row.ID == "l-future-schema" {
+			t.Errorf("List included unsupported-schema manifest row: %+v", row)
+		}
+	}
+	findRow(t, rows, "i-v1")
+	findRow(t, rows, "l-v1")
+}
