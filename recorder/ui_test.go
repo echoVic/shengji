@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
 	"shengji/recorder/internal/control"
@@ -146,5 +147,93 @@ func TestMarkerPanel(t *testing.T) {
 	}
 	if u := tt.Untracked(); len(u) > 0 {
 		t.Errorf("untracked reads: %v", u)
+	}
+}
+
+func TestCapturePanelDuringMeetingRecordingShowsNoIdeaControls(t *testing.T) {
+	a := viewTestApp()
+	a.sig.snapshot.Set(control.Snapshot{
+		Phase: control.PhaseRecording, Kind: vault.KindMeeting, ElapsedMs: 3000,
+	})
+	tt := ui.NewTester(a.captureView, 360, 280)
+	if !tt.HasText("会议正在录制") || !tt.HasText("打开主窗口") {
+		t.Fatalf("meeting-active capture panel missing notice: %q", tt.Texts())
+	}
+	for _, unwanted := range []string{"保存灵感", "取消", "开始录音"} {
+		if tt.HasText(unwanted) {
+			t.Errorf("capture panel offered idea control %q while a meeting is recording", unwanted)
+		}
+	}
+	if err := tt.Click("打开主窗口"); err != nil {
+		t.Fatal(err)
+	}
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Errorf("untracked reads: %v", u)
+	}
+}
+
+func TestSaveIdeaCannotFinishMeetingRecording(t *testing.T) {
+	a := newTestApplication(t)
+	grantMicrophone(t)
+	stubDeviceAndCapture(t)
+	stubQuietDialogs(t)
+	swap(t, &keepAwake, func(string, bool) func() { return func() {} })
+
+	a.startFlow(vault.KindMeeting)
+	if err := a.ctl.FeedPCM16(make([]byte, 32000)); err != nil {
+		t.Fatal(err)
+	}
+	a.saveIdea("会议不是灵感")
+	snap := a.ctl.Snapshot()
+	if snap.Phase != control.PhaseRecording || snap.Kind != vault.KindMeeting {
+		t.Fatalf("saveIdea touched the meeting session: %+v", snap)
+	}
+	if n := inboxCount(t, a.root); n != 0 {
+		t.Fatalf("saveIdea published the meeting as an idea: inbox=%d", n)
+	}
+	a.cancel()
+}
+
+func TestIdeaCaptureCancelAsksForConfirmation(t *testing.T) {
+	a := newTestApplication(t)
+	grantMicrophone(t)
+	stubDeviceAndCapture(t)
+	swap(t, &keepAwake, func(string, bool) func() { return func() {} })
+	asked := make(chan struct{}, 1)
+	answer := make(chan int, 1)
+	swap(t, &dialogMessage, func(opts mygo.MessageOptions) (mygo.MessageResult, error) {
+		asked <- struct{}{}
+		return mygo.MessageResult{Button: <-answer}, nil
+	})
+	swap(t, &dialogError, func(title, content string) { t.Errorf("unexpected dialog: %s", title) })
+
+	a.startFlow(vault.KindIdea)
+	tt := ui.NewTester(a.captureView, 360, 280)
+	if err := tt.Click("取消"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-asked:
+	case <-time.After(2 * time.Second):
+		t.Fatal("取消 did not ask for confirmation")
+	}
+	answer <- 0 // 继续录音
+	time.Sleep(20 * time.Millisecond)
+	if snap := a.ctl.Snapshot(); snap.Phase == control.PhaseIdle {
+		t.Fatal("取消 discarded the recording without confirmation")
+	}
+	go a.confirmCancel()
+	select {
+	case <-asked:
+	case <-time.After(2 * time.Second):
+		t.Fatal("confirmCancel did not prompt")
+	}
+	answer <- 1
+	deadline := time.Now().Add(2 * time.Second)
+	for a.ctl.Snapshot().Phase != control.PhaseIdle {
+		if time.Now().After(deadline) {
+			t.Fatal("confirmed cancel did not discard the idea recording")
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }

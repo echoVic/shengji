@@ -345,7 +345,8 @@ func (a *application) handleCaptureError(err error) {
 // saveIdea attaches the optional text and finishes the idea recording.
 func (a *application) saveIdea(text string) {
 	a.opMu.Lock()
-	if a.ctl.Snapshot().Phase == control.PhaseIdle {
+	snap := a.ctl.Snapshot()
+	if snap.Phase == control.PhaseIdle || snap.Kind != vault.KindIdea {
 		a.opMu.Unlock()
 		return
 	}

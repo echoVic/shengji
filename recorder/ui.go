@@ -351,7 +351,21 @@ func (a *application) captureVoiceView() {
 			ui.PrimaryButton("开始录音").OnClick(func() { go a.startFlow(vault.KindIdea) })
 		})
 	})
-	ui.Show(func() bool { return snap.Get().Phase != control.PhaseIdle }, func() {
+	// This panel only owns the idea capture it started. While another session
+	// (for example a meeting started from the tray or hotkey) is active it
+	// must not offer to save or cancel that session.
+	ui.Show(func() bool {
+		return snap.Get().Phase != control.PhaseIdle && snap.Get().Kind != vault.KindIdea
+	}, func() {
+		ui.Column().Style(s.Gap(10)).Children(func() {
+			ui.Text("会议正在录制").Style(s.FontSize(16), s.FontWeight(s.Semibold))
+			ui.Text("这个面板只用于记灵感，不会影响正在录制的会议。").Style(mutedStyle)
+			ui.Button("打开主窗口").OnClick(a.showMainWindow)
+		})
+	})
+	ui.Show(func() bool {
+		return snap.Get().Phase != control.PhaseIdle && snap.Get().Kind == vault.KindIdea
+	}, func() {
 		ui.Column().Style(s.Gap(8), s.Grow(1)).Children(func() {
 			ui.Text(func() string { return hhmmss(snap.Get().ElapsedMs) }).
 				Style(s.FontSize(22), s.FontWeight(s.Bold))
@@ -365,7 +379,7 @@ func (a *application) captureVoiceView() {
 					text := a.sig.ideaText.Peek()
 					go a.saveIdea(text)
 				})
-				ui.Button("取消").OnClick(func() { go a.cancel() })
+				ui.Button("取消").OnClick(func() { go a.confirmCancel() })
 			})
 		})
 	})
