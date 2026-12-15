@@ -571,3 +571,70 @@ test('queue submission rejections are not reported as queued success', async (t)
   assert.equal(response.status, 500);
   assert.equal((await response.json()).ok, false);
 });
+
+test('busy queue still propagates a delayed submission rejection and never returns queued success', async (t) => {
+  const vault = await makeVaultTree(t);
+  const service = makeService(t, { vaultPath: vault, now: () => FIXED_NOW });
+  const handler = createHttpHandler(service);
+
+  const created = await handler(makeRequest('POST', { action: 'createTextNote' }, { text: '忙碌队列延迟拒绝便签' }));
+  const { id } = await created.json();
+
+  // queue.idle() stays pending forever, as if another job were still running.
+  service.queue.idle = () => new Promise(() => {});
+  service.queue.requestAnalyze = () => new Promise((_, reject) => {
+    setTimeout(() => reject(new Error('delayed analyze submission rejected')), 15);
+  });
+
+  await assert.rejects(
+    () => service.requestAnalyze(id, { consent: true }),
+    /delayed analyze submission rejected/,
+  );
+  let response = await handler(makeRequest('POST', { action: 'analyze' }, { id }));
+  assert.equal(response.status, 500);
+  let body = await response.json();
+  assert.equal(body.ok, false);
+  assert.equal(body.error.code, 'internal_error');
+
+  await assert.rejects(
+    () => service.setKind(id, 'meeting', { consent: true }),
+    /delayed analyze submission rejected/,
+  );
+
+  const audio = await seedAudioRecord(vault, {
+    durationMs: 1000,
+    manifest: { id: 'r-1797325512000-00f0f0f0' },
+    library: { processing: { state: 'needs_setup', error: { step: 'transcribe', code: 'speech_unavailable', message: 'no speech' } } },
+  });
+  service.queue.requestTranscribe = () => new Promise((_, reject) => {
+    setTimeout(() => reject(new Error('delayed transcribe submission rejected')), 15);
+  });
+  await assert.rejects(
+    () => service.requestRetranscribe(audio.id),
+    /delayed transcribe submission rejected/,
+  );
+  response = await handler(makeRequest('POST', { action: 'retranscribe' }, { id: audio.id }));
+  assert.equal(response.status, 500);
+  body = await response.json();
+  assert.equal(body.ok, false);
+});
+
+test('service action returns as soon as the queue accepts, without waiting for the job promise', async (t) => {
+  const vault = await makeVaultTree(t);
+  const service = makeService(t, { vaultPath: vault, now: () => FIXED_NOW });
+  const created = await service.createTextNote('队列接受信号便签');
+
+  let acceptedCalls = 0;
+  service.queue.requestAnalyze = (target, options = {}) => {
+    acceptedCalls += 1;
+    options.onAccepted();
+    return new Promise(() => {});
+  };
+  const outcome = await Promise.race([
+    service.requestAnalyze(created.id, { consent: true }),
+    new Promise((resolve) => setTimeout(() => resolve('timeout'), 300)),
+  ]);
+  assert.notEqual(outcome, 'timeout');
+  assert.equal(outcome.queued, true);
+  assert.equal(acceptedCalls, 1);
+});

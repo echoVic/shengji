@@ -303,8 +303,13 @@ export class ProcessingQueue {
     this.#checkIdle();
   }
 
-  /** Set queued (clearing error) and enqueue a transcription. Resolves when the job ends. */
-  async requestTranscribe(id) {
+  /**
+   * Set queued (clearing error) and enqueue a transcription. Resolves when
+   * the job ends. options.onAccepted fires once the job is actually queued
+   * (so a caller can distinguish acceptance from a delayed preflight failure).
+   */
+  async requestTranscribe(id, options = {}) {
+    const onAccepted = options && typeof options.onAccepted === 'function' ? options.onAccepted : null;
     if (this.#stopped) return;
     await this.cancel(id);
     const updated = await this.store.update(id, (d) => {
@@ -312,15 +317,23 @@ export class ProcessingQueue {
       return d;
     });
     if (updated === null) return Promise.resolve();
-    return this.#enqueue(id, 'transcribe');
+    const pending = this.#enqueue(id, 'transcribe');
+    if (onAccepted) onAccepted();
+    return pending;
   }
 
-  /** Enqueue an analysis; state becomes analyzing only when the job starts. */
-  async requestAnalyze(id) {
+  /**
+   * Enqueue an analysis; state becomes analyzing only when the job starts.
+   * options.onAccepted fires once the job is actually queued.
+   */
+  async requestAnalyze(id, options = {}) {
+    const onAccepted = options && typeof options.onAccepted === 'function' ? options.onAccepted : null;
     if (this.#stopped) return;
     const library = await this.store.read(id);
     if (library === null) return Promise.resolve();
-    return this.#enqueue(id, 'analyze');
+    const pending = this.#enqueue(id, 'analyze');
+    if (onAccepted) onAccepted();
+    return pending;
   }
 
   async #notifyChangedQuietly(id, signal) {

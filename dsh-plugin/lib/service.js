@@ -140,30 +140,29 @@ export class ShengjiService {
     return detail;
   }
 
+  /** Build the acceptance signal passed to queue.requestAnalyze / requestTranscribe. */
+  #queueAcceptance() {
+    let resolveAccepted = null;
+    const accepted = new Promise((resolve) => { resolveAccepted = resolve; });
+    return { accepted, onAccepted: () => { if (resolveAccepted) resolveAccepted(); } };
+  }
+
   /**
-   * Wait (bounded) until the queue has accepted the submitted work, without
-   * waiting for the job itself to finish. Returns promptly when the queue is
-   * already busy or the submission has settled.
+   * Wait until the queue actually accepted the submission. The real queue
+   * fires options.onAccepted once the job is enqueued, so a busy queue no
+   * longer ends this wait early. Without an acceptance signal (test doubles)
+   * we wait for the submission promise to settle. Either path propagates a
+   * rejection; a failed submission is never converted into success.
    */
-  async #waitForQueueAccept(pending) {
+  async #waitForQueueAccept(pending, accepted) {
     if (!pending || typeof pending.then !== 'function') return;
-    let settled = false;
-    let failed = false;
-    let failure = null;
-    pending.then(
-      () => { settled = true; },
-      (error) => { settled = true; failed = true; failure = error; },
-    );
-    for (let attempt = 0; attempt < 100 && !settled; attempt += 1) {
-      const outcome = await Promise.race([
-        this.queue.idle().then(() => 'idle'),
-        new Promise((resolveIdle) => { setTimeout(() => resolveIdle('busy'), 2); }),
-      ]);
-      if (settled) break;
-      if (outcome === 'busy') break;
-      await new Promise((resolveTick) => { setTimeout(resolveTick, 0); });
+    if (!accepted || typeof accepted.then !== 'function') {
+      await pending;
+      return;
     }
-    if (failed) throw failure;
+    const settled = pending.then(() => 'settled');
+    settled.catch(() => {}); // accepted may win first; keep a late failure handled
+    await Promise.race([accepted.then(() => 'accepted'), settled]);
   }
 
   /**
@@ -496,8 +495,9 @@ export class ShengjiService {
     if (updated === null) throw notFound(id);
     await this.refreshIndex(id);
     if (hasContent) {
-      const pending = this.queue.requestAnalyze(id);
-      await this.#waitForQueueAccept(pending);
+      const acceptance = this.#queueAcceptance();
+      const pending = this.queue.requestAnalyze(id, { onAccepted: acceptance.onAccepted });
+      await this.#waitForQueueAccept(pending, acceptance.accepted);
       return { queued: true };
     }
     return { queued: false };
@@ -517,8 +517,9 @@ export class ShengjiService {
       }
       await writeSettings(this.vaultPath, { ...settings, analysisConsentAt: this.#nowIso() });
     }
-    const pending = this.queue.requestAnalyze(id);
-    await this.#waitForQueueAccept(pending);
+    const acceptance = this.#queueAcceptance();
+    const pending = this.queue.requestAnalyze(id, { onAccepted: acceptance.onAccepted });
+    await this.#waitForQueueAccept(pending, acceptance.accepted);
     return { queued: true };
   }
 
@@ -529,8 +530,9 @@ export class ShengjiService {
     if (detail.manifest.inputType !== 'audio') {
       throw new ShengjiError('not_audio', 'Only audio records can be re-transcribed.', 400);
     }
-    const pending = this.queue.requestTranscribe(id);
-    await this.#waitForQueueAccept(pending);
+    const acceptance = this.#queueAcceptance();
+    const pending = this.queue.requestTranscribe(id, { onAccepted: acceptance.onAccepted });
+    await this.#waitForQueueAccept(pending, acceptance.accepted);
     return { queued: true };
   }
 
