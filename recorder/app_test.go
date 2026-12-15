@@ -20,6 +20,7 @@ import (
 	"shengji/recorder/internal/history"
 	"shengji/recorder/internal/hotkeys"
 	"shengji/recorder/internal/platform"
+	"shengji/recorder/internal/session"
 	"shengji/recorder/internal/settings"
 	"shengji/recorder/internal/vault"
 )
@@ -454,5 +455,114 @@ func TestReadRowTextForTextNote(t *testing.T) {
 	a.showRowText(rows[0])
 	if a.sig.textBody.Peek() != "买牛奶\n以及面包" || a.sig.textTitle.Peek() != rows[0].Title {
 		t.Fatalf("text signals = %q / %q", a.sig.textTitle.Peek(), a.sig.textBody.Peek())
+	}
+}
+
+// A second launch must be turned away by the single-instance lock before
+// newApplication runs control.Recover: otherwise it would repair and publish
+// the first instance's still-recording session.
+func TestSecondInstanceDoesNotRecoverLiveSession(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	root, err := vault.DefaultRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := vault.EnsureLayout(root); err != nil {
+		t.Fatal(err)
+	}
+	s := settings.Default()
+	ctl, err := control.New(control.Options{
+		Root:    root,
+		ChunkMs: int64(s.ChunkSeconds) * 1000,
+		Now:     time.Now,
+		Random:  rand.Reader,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ctl.StartMeeting(control.Device{ID: "mic-1", Name: "USB Mic"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ctl.FeedPCM16(make([]byte, 32000)); err != nil {
+		t.Fatal(err)
+	}
+	id := ctl.Snapshot().ID
+	if id == "" {
+		t.Fatal("no live session id")
+	}
+	tempPath := filepath.Join(session.AudioDir(root, id), ".000001.wav.tmp")
+	if _, err := os.Stat(tempPath); err != nil {
+		t.Fatalf("first instance's live temp chunk: %v", err)
+	}
+
+	oldLock := requestSingleInstanceLock
+	requestSingleInstanceLock = func() bool { return false }
+	t.Cleanup(func() { requestSingleInstanceLock = oldLock })
+
+	run() // second launch: lock refused, so it must return before recovery
+
+	if _, err := os.Stat(tempPath); err != nil {
+		t.Fatalf("second launch touched the live session's temp chunk: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(session.Dir(root, id), "session.json")); err != nil {
+		t.Fatalf("second launch removed the live session: %v", err)
+	}
+	if n := inboxCount(t, root); n != 0 {
+		t.Fatalf("second launch published %d inbox entries: recovery ran before the lock", n)
+	}
+	live, err := session.Load(root, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if live.State != session.StateRecording {
+		t.Fatalf("live session state = %q, want recording", live.State)
+	}
+}
+
+// stopPlayback must not close the sequence reader while mygoaudio's decoder
+// goroutine can still be reading it. Run with -race.
+func TestStopPlaybackDoesNotRaceWithDecoder(t *testing.T) {
+	a := newTestApplication(t)
+	grantMicrophone(t)
+	stubDeviceAndCapture(t)
+	stubQuietDialogs(t)
+	swap(t, &keepAwake, func(string, bool) func() { return func() {} })
+
+	a.startFlow(vault.KindMeeting)
+	if err := a.ctl.FeedPCM16(make([]byte, 32000)); err != nil {
+		t.Fatal(err)
+	}
+	a.finish()
+	rows, err := history.List(a.root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var row *history.Row
+	for i := range rows {
+		if rows[i].InputType == vault.InputAudio {
+			row = &rows[i]
+			break
+		}
+	}
+	if row == nil {
+		t.Fatalf("no audio row after finish: %+v", rows)
+	}
+
+	for i := 0; i < 20; i++ {
+		a.playRow(*row)
+		a.playbackMu.Lock()
+		p := a.playback
+		a.playbackMu.Unlock()
+		if p == nil {
+			t.Fatal("playRow did not set a playback")
+		}
+		a.stopPlayback()
+		if _, err := p.seq.Read(make([]byte, 2)); !errors.Is(err, os.ErrClosed) {
+			t.Fatalf("sequence reader still open after stop: err=%v", err)
+		}
+		if p.player.Playing() {
+			t.Fatal("player still playing after stopPlayback")
+		}
 	}
 }

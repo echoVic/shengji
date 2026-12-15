@@ -6,15 +6,25 @@ import (
 	"github.com/egoist/mygo"
 )
 
+// requestSingleInstanceLock is a seam so a test can play the second launch
+// without starting a second app.
+var requestSingleInstanceLock = mygo.App.RequestSingleInstanceLock
+
 func main() {
+	run()
+}
+
+// run acquires the single-instance lock before touching the vault: a second
+// launch must return here without running control.Recover on the first
+// instance's live session.
+func run() {
+	mygo.App.SetName("声记")
+	if !requestSingleInstanceLock() {
+		return
+	}
 	app, err := newApplication()
 	if err != nil {
 		log.Fatal("声记: ", err)
-	}
-
-	mygo.App.SetName("声记")
-	if !mygo.App.RequestSingleInstanceLock() {
-		return
 	}
 	mygo.App.OnSecondInstance(func(args []string, workingDir string) {
 		app.showMainWindow()

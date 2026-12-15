@@ -82,9 +82,39 @@ type application struct {
 type activePlayback struct {
 	player   *mygoaudio.Player
 	seq      *history.SequenceReader
+	reader   *playbackReader
 	title    string
 	duration time.Duration
 }
+
+// playbackReader closes the sequence reader at most once and closes done
+// after it. mygoaudio's decoder goroutine calls Close when the player closes;
+// as that goroutine is the only one reading the sequence, Close is serialised
+// with every Read.
+type playbackReader struct {
+	seq  *history.SequenceReader
+	done chan struct{}
+	once sync.Once
+	err  error
+}
+
+func (r *playbackReader) Close() error {
+	r.once.Do(func() {
+		r.err = r.seq.Close()
+		close(r.done)
+	})
+	return r.err
+}
+
+// playbackDecoder gives the mygoaudio decoder an io.Closer. Its stream decode
+// goroutine calls Close after it stops reading; Player.Close sets the stream
+// closed and wakes it, whereas Player.Stop alone does not wait for it.
+type playbackDecoder struct {
+	mygoaudio.Decoder
+	reader *playbackReader
+}
+
+func (d *playbackDecoder) Close() error { return d.reader.Close() }
 
 // newApplication loads the vault and settings, builds the single controller
 // and recovers crash-interrupted sessions. It performs no UI work so it can
@@ -516,12 +546,14 @@ func (a *application) playRow(row history.Row) {
 		dialogError("无法播放", err.Error())
 		return
 	}
-	player := mygoaudio.NewPlayer(dec)
+	reader := &playbackReader{seq: seq, done: make(chan struct{})}
+	player := mygoaudio.NewPlayer(&playbackDecoder{Decoder: dec, reader: reader})
 	// Only one player at a time.
 	a.stopPlayback()
 	p := &activePlayback{
 		player:   player,
 		seq:      seq,
+		reader:   reader,
 		title:    row.Title,
 		duration: time.Duration(pb.TotalMs) * time.Millisecond,
 	}
@@ -536,7 +568,9 @@ func (a *application) playRow(row history.Row) {
 	a.sig.playing.Set(true)
 }
 
-// stopPlayback stops the player and closes its sequence reader.
+// stopPlayback stops the player, lets the decoder goroutine stop reading
+// and close the sequence reader, then waits for that close before returning.
+// Closing the reader right after Stop would race with an in-flight Read.
 func (a *application) stopPlayback() {
 	a.playbackMu.Lock()
 	p := a.playback
@@ -546,7 +580,9 @@ func (a *application) stopPlayback() {
 		return
 	}
 	p.player.Stop()
-	_ = p.seq.Close()
+	p.player.Close()
+	<-p.reader.done
+	_ = p.seq.Close() // idempotent; the decoder goroutine closed it above
 	a.sig.playing.Set(false)
 }
 
@@ -559,6 +595,8 @@ func (a *application) playbackEnded(p *activePlayback) {
 	a.playback = nil
 	a.playbackMu.Unlock()
 	playErr := p.player.Err()
+	p.player.Close()
+	<-p.reader.done
 	_ = p.seq.Close()
 	dur := p.duration.Milliseconds()
 	a.uiUpdate(func() {
