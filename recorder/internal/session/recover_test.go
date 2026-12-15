@@ -1,6 +1,8 @@
 package session
 
 import (
+	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -773,5 +775,50 @@ func TestRecoverProcessesSessionsInNameOrder(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(vault.SessionsDir(root), rep.ID)); err != nil {
 			t.Errorf("skipped dir %s was removed: %v", rep.ID, err)
 		}
+	}
+}
+
+func TestRecoverDiscardsUnrepairableShortTemp(t *testing.T) {
+	for _, size := range []int{0, 2, 43} {
+		t.Run(fmt.Sprintf("%d-byte temp", size), func(t *testing.T) {
+			root := newTestRoot(t)
+			f := testAudio(t, root, testNow, []byte{0xaa, 0xbb, 0xcc, 0xdd}, vault.KindMeeting, "mic-1", "Mic")
+			audioDir := AudioDir(root, f.ID)
+			writeSealedWAV(t, audioDir, 1, 1000, 0x01)
+			tmpPath := filepath.Join(audioDir, ".000002.wav.tmp")
+			if err := os.WriteFile(tmpPath, bytes.Repeat([]byte{0x02}, size), 0o600); err != nil {
+				t.Fatalf("write truncated temp: %v", err)
+			}
+			recoveredAt := testNow.Add(time.Hour)
+			reports, err := RecoverAll(root, recoveredAt)
+			if err != nil {
+				t.Fatalf("RecoverAll: %v", err)
+			}
+			if len(reports) != 1 || reports[0].Err != nil || !reports[0].Published {
+				t.Fatalf("reports = %+v, want one successful recovery that discards the short temp", reports)
+			}
+			inboxDir := filepath.Join(vault.InboxDir(root), f.ID)
+			m := readTestManifest(t, filepath.Join(inboxDir, "manifest.json"))
+			want := []vault.Chunk{{Index: 1, File: "audio/000001.wav", StartMs: 0, DurationMs: 1000, Bytes: 32044}}
+			if m.Audio == nil || !reflect.DeepEqual(m.Audio.Chunks, want) {
+				t.Errorf("manifest chunks = %+v, want only the sealed chunk %+v", m.Audio, want)
+			}
+			if !m.Recovered || m.EndedAt == nil || *m.EndedAt != vault.FormatTimestamp(recoveredAt) {
+				t.Errorf("recovered=%v endedAt=%v, want true and %s", m.Recovered, m.EndedAt, vault.FormatTimestamp(recoveredAt))
+			}
+			if err := vault.ValidateManifest(&m); err != nil {
+				t.Fatalf("vault.ValidateManifest: %v", err)
+			}
+			entries, err := os.ReadDir(filepath.Join(inboxDir, "audio"))
+			if err != nil {
+				t.Fatalf("ReadDir(inbox audio): %v", err)
+			}
+			if len(entries) != 1 || entries[0].Name() != "000001.wav" {
+				t.Errorf("inbox audio entries = %v, want only 000001.wav (short temp discarded)", entries)
+			}
+			if _, err := os.Stat(Dir(root, f.ID)); !os.IsNotExist(err) {
+				t.Errorf("session dir still exists after recovery (stat err = %v)", err)
+			}
+		})
 	}
 }

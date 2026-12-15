@@ -142,8 +142,20 @@ func recoverSession(root, id string, now time.Time) RecoveryReport {
 		}
 		dataBytes, err := audio.RepairTempWAV(tmpPath)
 		if err != nil {
-			report.Err = fmt.Errorf("session: %s: repair temp chunk %06d: %w", id, next, err)
-			return report
+			if !errors.Is(err, audio.ErrBadWAV) {
+				report.Err = fmt.Errorf("session: %s: repair temp chunk %06d: %w", id, next, err)
+				return report
+			}
+			// The temp was created but its 44-byte placeholder header was
+			// never written (crash inside openActive): it is unrepairable,
+			// so discard it and keep the already sealed chunks recoverable.
+			delete(temps, next)
+			if err := os.Remove(tmpPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+				report.Err = fmt.Errorf("session: %s: remove unrepairable temp chunk %06d: %w", id, next, err)
+				return report
+			}
+			audioChanged = true
+			continue
 		}
 		delete(temps, next)
 		if dataBytes == 0 {
