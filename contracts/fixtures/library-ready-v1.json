@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "id": "r-1797325512000-a1b2c3d4",
+  "title": "会议录音 · 12月15日 16:05",
+  "titleEdited": false,
+  "kind": "meeting",
+  "tags": [],
+  "userText": "",
+  "createdAt": "2026-12-15T09:05:12.000Z",
+  "updatedAt": "2026-12-15T09:10:01.000Z",
+  "processing": {"state": "ready", "error": null},
+  "current": {"transcript": 1, "analysis": 1}
+}

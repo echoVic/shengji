@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "id": "r-1797325812000-c3d4e5f6",
+  "kindIntent": "idea",
+  "inputType": "text",
+  "createdAt": "2026-12-15T09:10:12.000Z",
+  "endedAt": null,
+  "text": "把评审改成异步：先在文档里评论 48 小时，再开会只讨论分歧。",
+  "recovered": false,
+  "audio": null,
+  "markers": [],
+  "capture": null
+}
