@@ -7,10 +7,36 @@
  * writes. A cancelled job never writes failed/terminal state.
  */
 import { setTimeout as delay } from 'node:timers/promises';
+import { join } from 'node:path';
 import { SetupRequiredError } from './errors.js';
 import { transcribeManifest } from './speech.js';
 import { analyzeRecord, readModelSelection } from './analysis.js';
 import { readSettings as readSettingsFromDisk } from './settings.js';
+import { readJsonFile, writeJsonAtomic } from './vault.js';
+
+const QUEUE_INTENTS_VERSION = 1;
+
+/** DSH-owned queue intent file; library.json stays exactly the frozen v1 contract. */
+export function queueIntentFilePath(vaultPath) {
+  return join(vaultPath, '.state', 'queue.json');
+}
+
+async function readQueueIntents(vaultPath) {
+  const intents = new Map();
+  let doc;
+  try {
+    doc = await readJsonFile(queueIntentFilePath(vaultPath));
+  } catch {
+    return intents;
+  }
+  if (doc === null || typeof doc !== 'object' || Array.isArray(doc)) return intents;
+  const pending = doc.pending;
+  if (pending === null || typeof pending !== 'object' || Array.isArray(pending)) return intents;
+  for (const [id, intent] of Object.entries(pending)) {
+    if (intent === 'analyze' || intent === 'transcribe') intents.set(id, intent);
+  }
+  return intents;
+}
 
 function messageOf(error, fallback) {
   if (error && typeof error.message === 'string' && error.message.trim().length > 0) return error.message;
@@ -35,6 +61,9 @@ export class ProcessingQueue {
   #kickTail = Promise.resolve();
   #kickPending = 0;
   #stopped = false;
+  #jobSeq = 0;
+  #intents = new Map();
+  #intentWrite = Promise.resolve();
 
   constructor({
     store,
@@ -81,7 +110,39 @@ export class ProcessingQueue {
     } catch {}
   }
 
-  /** Recover interrupted states, then kick the queue to resume work. */
+  #persistIntents() {
+    const pending = {};
+    for (const [id, intent] of this.#intents) pending[id] = intent;
+    const doc = { schemaVersion: QUEUE_INTENTS_VERSION, pending };
+    const write = this.#intentWrite.then(() => writeJsonAtomic(queueIntentFilePath(this.vaultPath), doc));
+    this.#intentWrite = write.catch(() => {});
+    return write.catch((error) => {
+      this.#logFailure({ step: 'queue', code: codeOf(error, 'intent_write_failed') });
+    });
+  }
+
+  async #setIntent(id, intent) {
+    if (this.#intents.get(id) === intent) return;
+    this.#intents.set(id, intent);
+    await this.#persistIntents();
+  }
+
+  async #clearIntent(id, type) {
+    const current = this.#intents.get(id);
+    if (current === undefined) return;
+    if (type !== undefined && current !== type) return;
+    this.#intents.delete(id);
+    await this.#persistIntents();
+  }
+
+  /**
+   * Recover interrupted states, then kick the queue to resume work.
+   *
+   * Pending work intent is persisted in the DSH-owned .state/queue.json file
+   * (never in the frozen library.json contract): a queued analyze survives a
+   * restart, and a re-transcription resumes even though an older transcript
+   * still exists. Legacy records without intent keep the old recovery shape.
+   */
   async start() {
     this.#stopped = false;
     let libs = [];
@@ -90,25 +151,41 @@ export class ProcessingQueue {
     } catch (error) {
       this.#logFailure({ step: 'queue', code: codeOf(error, 'list_failed') });
     }
+    this.#intents = await readQueueIntents(this.vaultPath);
+    const states = new Map();
     for (const lib of libs) {
+      let state = lib.processing.state;
       try {
-        if (lib.processing.state === 'transcribing') {
-          await this.store.update(lib.id, (d) => {
+        if (state === 'transcribing') {
+          const updated = await this.store.update(lib.id, (d) => {
             if (d.processing.state !== 'transcribing') return false;
             d.processing = { state: 'queued', error: null };
             return d;
           });
-        } else if (lib.processing.state === 'analyzing') {
-          await this.store.update(lib.id, (d) => {
+          if (updated !== null) state = 'queued';
+          this.#intents.set(lib.id, 'transcribe');
+        } else if (state === 'analyzing') {
+          const nextState = this.#intents.get(lib.id) === 'analyze' ? 'queued' : 'transcribed';
+          const updated = await this.store.update(lib.id, (d) => {
             if (d.processing.state !== 'analyzing') return false;
-            d.processing = { state: 'transcribed', error: null };
+            d.processing = { state: nextState, error: null };
             return d;
           });
+          if (updated !== null) state = nextState;
         }
       } catch (error) {
         this.#logFailure({ id: lib.id, step: 'queue', code: codeOf(error, 'recover_failed') });
       }
+      states.set(lib.id, state);
     }
+    for (const [id, intent] of [...this.#intents]) {
+      const state = states.get(id);
+      const valid = intent === 'analyze'
+        ? state === 'queued' || state === 'transcribed' || state === 'analyzing'
+        : state === 'queued' || state === 'transcribing';
+      if (!valid) this.#intents.delete(id);
+    }
+    await this.#persistIntents();
     await this.kick();
   }
 
@@ -132,6 +209,7 @@ export class ProcessingQueue {
       await active.done;
     }
     await this.#kickTail;
+    await this.#intentWrite;
     this.#checkIdle();
   }
 
@@ -180,17 +258,50 @@ export class ProcessingQueue {
     }
   }
 
+  #jobsFor(id, type) {
+    const out = [];
+    for (const job of this.#jobs.values()) {
+      if (job.id === id && job.type === type) out.push(job);
+    }
+    return out;
+  }
+
+  #hasJob(id, type) {
+    return this.#jobsFor(id, type).length > 0;
+  }
+
+  #hasOtherJob(job) {
+    for (const other of this.#jobs.values()) {
+      if (other !== job && other.id === job.id && other.type === job.type) return true;
+    }
+    return false;
+  }
+
   async #kickOne(lib, settings) {
     if (this.#stopped) return;
     const id = lib.id;
     let state = lib.processing.state;
+    const intent = this.#intents.get(id);
+
+    // A persisted pending analyze resumes regardless of autoAnalyze settings:
+    // it was explicitly requested (and consented) before the restart.
+    if (intent === 'analyze' && (state === 'queued' || state === 'transcribed' || state === 'analyzing')) {
+      if (!this.#hasJob(id, 'analyze')) this.#enqueue(id, 'analyze');
+      return;
+    }
+    if (intent === 'transcribe' && (state === 'queued' || state === 'transcribing')) {
+      // Re-transcription keeps the old transcript as current until the new
+      // revision succeeds, so the transcript alone cannot tell us the intent.
+      if (!this.#hasJob(id, 'transcribe')) this.#enqueue(id, 'transcribe');
+      return;
+    }
 
     if (state === 'queued') {
-      if (this.#jobs.has(`${id}|transcribe`)) return;
+      if (this.#hasJob(id, 'transcribe')) return;
       // A record queued for an already-enqueued analysis is not waiting for
       // transcription: leave its queued state alone so a concurrent kick does
       // not reset it to transcribed and hide the running analyze from polling.
-      if (this.#jobs.has(`${id}|analyze`)) return;
+      if (this.#hasJob(id, 'analyze')) return;
       const detail = await this.store.detail(id);
       if (detail === null || this.#stopped) return;
       const isText = detail.manifest.inputType === 'text';
@@ -205,6 +316,7 @@ export class ProcessingQueue {
         const notified = await this.#notifyChanged(id, undefined);
         if (!notified || this.#stopped) return;
       } else {
+        await this.#setIntent(id, 'transcribe');
         this.#enqueue(id, 'transcribe');
         return;
       }
@@ -212,15 +324,25 @@ export class ProcessingQueue {
 
     if (this.#stopped) return;
     if (state === 'transcribed' && settings.autoAnalyze === true && settings.analysisConsentAt !== null) {
-      if (!this.#jobs.has(`${id}|analyze`)) this.#enqueue(id, 'analyze');
+      if (!this.#hasJob(id, 'analyze')) {
+        await this.#setIntent(id, 'analyze');
+        this.#enqueue(id, 'analyze');
+      }
     }
   }
 
-  #enqueue(id, type) {
+  #enqueue(id, type, { followUp = false } = {}) {
     if (this.#stopped) return Promise.resolve();
-    const key = `${id}|${type}`;
-    const existing = this.#jobs.get(key);
-    if (existing) return existing.promise;
+    const same = this.#jobsFor(id, type);
+    if (!followUp) {
+      if (same.length > 0) return same[0].promise;
+    } else {
+      // Coalesce with an already pending follow-up, but never with the job
+      // that is currently running: a request while analyzing means a rerun.
+      const pending = same.find((job) => job !== this.#active);
+      if (pending) return pending.promise;
+    }
+    const key = same.length === 0 ? `${id}|${type}` : `${id}|${type}#${++this.#jobSeq}`;
     let resolve;
     let doneResolve;
     const promise = new Promise((res) => { resolve = res; });
@@ -313,6 +435,7 @@ export class ProcessingQueue {
       active.controller?.abort();
       await active.done;
     }
+    await this.#clearIntent(id);
     this.#checkIdle();
   }
 
@@ -330,6 +453,7 @@ export class ProcessingQueue {
       return d;
     });
     if (updated === null) return Promise.resolve();
+    await this.#setIntent(id, 'transcribe');
     const pending = this.#enqueue(id, 'transcribe');
     if (onAccepted) onAccepted();
     return pending;
@@ -344,16 +468,21 @@ export class ProcessingQueue {
   async requestAnalyze(id, options = {}) {
     const onAccepted = options && typeof options.onAccepted === 'function' ? options.onAccepted : null;
     if (this.#stopped) return;
+    // Snapshot at call time: a concurrent first request that has not enqueued
+    // yet still dedupes, while a request arriving during a running analysis
+    // schedules a follow-up run instead of being silently coalesced away.
+    const followUp = this.#jobsFor(id, 'analyze').length > 0;
     const library = await this.store.read(id);
     if (library === null) return Promise.resolve();
-    if (!this.#jobs.has(`${id}|analyze`)) {
+    if (this.#jobsFor(id, 'analyze').length === 0) {
       const updated = await this.store.update(id, (d) => {
         d.processing = { state: 'queued', error: null };
         return d;
       });
       if (updated === null) return Promise.resolve();
     }
-    const pending = this.#enqueue(id, 'analyze');
+    await this.#setIntent(id, 'analyze');
+    const pending = this.#enqueue(id, 'analyze', { followUp });
     if (onAccepted) onAccepted();
     return pending;
   }
@@ -480,6 +609,7 @@ export class ProcessingQueue {
       }, { epoch });
       if (completed === null) return;
       if (signal.aborted || this.store.epoch(id) !== epoch) return;
+      if (!this.#hasOtherJob(job)) await this.#clearIntent(id, 'transcribe');
 
       await this.#notifyChanged(id, epoch, signal);
       if (signal.aborted || this.store.epoch(id) !== epoch) return;
@@ -488,6 +618,7 @@ export class ProcessingQueue {
       if (signal.aborted) return;
       await this.#failTranscribe(id, epoch, error, signal);
       if (signal.aborted || this.store.epoch(id) !== epoch) return;
+      if (!this.#hasOtherJob(job)) await this.#clearIntent(id, 'transcribe');
       await this.kick();
     }
   }
@@ -554,6 +685,7 @@ export class ProcessingQueue {
       }, { epoch });
       if (updated === null) return;
       if (signal.aborted || this.store.epoch(id) !== epoch) return;
+      if (!this.#hasOtherJob(job)) await this.#clearIntent(id, 'analyze');
 
       await this.#notifyChanged(id, epoch, signal);
       if (signal.aborted || this.store.epoch(id) !== epoch) return;
@@ -562,6 +694,7 @@ export class ProcessingQueue {
       if (signal.aborted) return;
       await this.#failAnalyze(id, epoch, error, signal);
       if (signal.aborted || this.store.epoch(id) !== epoch) return;
+      if (!this.#hasOtherJob(job)) await this.#clearIntent(id, 'analyze');
       await this.kick();
     }
   }

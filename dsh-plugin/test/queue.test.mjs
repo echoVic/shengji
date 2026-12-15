@@ -764,3 +764,108 @@ test('an analyze-queued record behind a busy worker is not reset to transcribed 
   assert.equal(finalB.processing.state, 'ready');
   assert.equal(finalB.current.analysis, 1);
 });
+
+function restartQueue(vault, { llm, speech }) {
+  const store = new RecordStore(vault, { now: () => new Date(NOW) });
+  const queue = new ProcessingQueue({
+    store, vaultPath: vault, speechToText: () => speech, llm: () => llm,
+    agentDefaultModel: () => ({ currentSelection: () => ({ provider: 'deepseek-official', model: 'deepseek-chat' }) }),
+    now: () => new Date(NOW), retryDelayMs: 0, sleep: async () => {},
+  });
+  return { store, queue };
+}
+
+test('restart preserves a queued analyze intent so the record still reaches ready', async (t) => {
+  const h = await queueHarness(t);
+  await h.queue.kick();
+  await h.queue.idle();
+
+  const second = await seedAudioRecord(h.vault, {
+    durationMs: 30000,
+    manifest: { id: 'r-1797325512000-b2b2c3d4' },
+  });
+  await h.queue.kick();
+  await h.queue.idle();
+  assert.equal((await h.store.read(second.id)).processing.state, 'transcribed');
+
+  const gate = deferred();
+  h.state.llm = hangingLlm(gate.promise);
+  const runA = h.queue.requestAnalyze(h.id);
+  await waitState(h.store, h.id, 'analyzing');
+  const runB = h.queue.requestAnalyze(second.id);
+  await waitUntil(async () => (await h.store.read(second.id)).processing.state === 'queued');
+  assert.ok(existsSync(join(h.vault, '.state', 'queue.json')), 'pending intent must live in DSH state, not library.json');
+  await h.queue.stop();
+  gate.resolve();
+  await Promise.all([runA, runB]);
+  await sleep(20);
+  assert.equal((await h.store.read(second.id)).processing.state, 'queued');
+
+  const restarted = restartQueue(h.vault, {
+    speech: makeSpeech(),
+    llm: fakeTextLlm(JSON.stringify(meetingResult())),
+  });
+  try {
+    await restarted.queue.start();
+    await restarted.queue.idle();
+    for (const id of [h.id, second.id]) {
+      const lib = await restarted.store.read(id);
+      assert.equal(lib.processing.state, 'ready');
+      assert.equal(lib.current.analysis, 1);
+      assert.equal((await restarted.store.readAnalysis(id)).template, 'meeting');
+    }
+  } finally {
+    await restarted.queue.stop();
+  }
+});
+
+test('restart resumes queued and interrupted retranscription even when an old transcript exists', async (t) => {
+  const h = await queueHarness(t);
+  await h.queue.kick();
+  await h.queue.idle();
+
+  const second = await seedAudioRecord(h.vault, {
+    durationMs: 30000,
+    manifest: { id: 'r-1797325512000-b2b2c3d4' },
+  });
+  await h.queue.kick();
+  await h.queue.idle();
+  assert.equal((await h.store.read(h.id)).current.transcript, 1);
+  assert.equal((await h.store.read(second.id)).current.transcript, 1);
+
+  const gate = deferred();
+  h.state.speech = {
+    snapshot: () => localSnapshot(),
+    resolve: (request) => ({ providerId: request.providerId, language: request.language, audio: request.audio }),
+    async transcribe() {
+      await gate.promise;
+      return { text: '迟到的转写' };
+    },
+  };
+  const runA = h.queue.requestTranscribe(h.id);
+  await waitState(h.store, h.id, 'transcribing');
+  const runB = h.queue.requestTranscribe(second.id);
+  await waitUntil(async () => (await h.store.read(second.id)).processing.state === 'queued');
+  await h.queue.stop();
+  gate.resolve();
+  await Promise.all([runA, runB]);
+  await sleep(20);
+  assert.equal((await h.store.read(second.id)).current.transcript, 1, 'old transcript is still current after the stop');
+  assert.equal((await h.store.read(second.id)).processing.state, 'queued');
+
+  const speech = makeSpeech({ text: '重启后的转写' });
+  const restarted = restartQueue(h.vault, { speech, llm: fakeTextLlm(JSON.stringify(meetingResult())) });
+  try {
+    await restarted.queue.start();
+    await restarted.queue.idle();
+    for (const id of [h.id, second.id]) {
+      const lib = await restarted.store.read(id);
+      assert.equal(lib.processing.state, 'transcribed');
+      assert.equal(lib.current.transcript, 2);
+      assert.equal((await restarted.store.readTranscript(id)).segments[0].text, '重启后的转写');
+    }
+    assert.equal(speech.calls.length, 2);
+  } finally {
+    await restarted.queue.stop();
+  }
+});
