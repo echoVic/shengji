@@ -213,6 +213,7 @@ function createDetailBackend(initial = {}) {
     detailGets: 0,
     pendingStaleDetails: [],
     lagAnalyzeState: false,
+    analyzeSetsQueued: false,
     failChunk: false,
     setKindConsentErrors: 0,
     analyzeConsentErrors: 0,
@@ -284,7 +285,7 @@ function createDetailBackend(initial = {}) {
       if (consentMissing && body.consent !== true) return { status: 409, body: errorBody('consent_required', 'Explicit consent is required.') };
       if (consentMissing) state.status.settings.analysisConsentAt = '2026-12-15T11:00:00.000Z';
       if (state.lagAnalyzeState === true) state.pendingStaleDetails.push(structuredClone(detail));
-      detail.library.processing.state = 'analyzing';
+      detail.library.processing.state = state.analyzeSetsQueued === true ? 'queued' : 'analyzing';
       detail.library.processing.error = null;
       return { status: 200, body: { ok: true, queued: true } };
     }
@@ -1028,6 +1029,41 @@ test('an accepted analyze keeps polling when the first detail GET still returns 
   assert.ok(backend.state.detailGets > getsBeforePoll);
   assert.ok(textOf(rendered).includes('新的摘要。'), 'the new analysis appears once the poll reads ready');
   assert.equal([...boot.intervals.values()].filter((entry) => entry.ms === 2000).length, 0, 'polling stops after the new ready result is seen');
+  assertNoMissing(boot);
+});
+
+test('an accepted analyze polls through queued, analyzing and ready while the watch stays active', async () => {
+  const backend = createDetailBackend();
+  backend.state.status.settings.analysisConsentAt = '2026-12-15T10:00:00.000Z';
+  backend.state.analyzeSetsQueued = true;
+  const audio = makeFakeAudioContext();
+  const { boot, main, tree } = await openDetail('zh', backend, audio, AUDIO_ID);
+  let rendered = tree;
+  buttonText(rendered, '重新解析')[0].props.onClick();
+  rendered = await settle(boot, main);
+  assert.equal(backend.state.analyzeBodies.length, 1);
+  assert.ok(textOf(rendered).includes('排队中'), 'the accepted analyze shows the queued state');
+  let poll = [...boot.intervals.values()].find((entry) => entry.ms === 2000);
+  assert.ok(poll, 'the queued state keeps the 2000ms poll');
+
+  backend.state.details[AUDIO_ID].library.processing.state = 'analyzing';
+  poll.callback();
+  rendered = await settle(boot, main);
+  assert.ok(textOf(rendered).includes('整理中'));
+  assert.ok(textOf(rendered).includes('团队讨论了定价方案与下一步。'));
+  poll = [...boot.intervals.values()].find((entry) => entry.ms === 2000);
+  assert.ok(poll, 'analyzing keeps polling');
+
+  const detail = backend.state.details[AUDIO_ID];
+  detail.library.processing.state = 'ready';
+  detail.analysis = Object.assign({}, detail.analysis, {
+    revision: 2,
+    result: Object.assign({}, detail.analysis.result, { summary: '新一轮摘要。' }),
+  });
+  poll.callback();
+  rendered = await settle(boot, main);
+  assert.ok(textOf(rendered).includes('新一轮摘要。'));
+  assert.equal([...boot.intervals.values()].filter((entry) => entry.ms === 2000).length, 0, 'polling stops at the new ready result');
   assertNoMissing(boot);
 });
 

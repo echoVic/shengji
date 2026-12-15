@@ -729,3 +729,38 @@ test('requestAnalyze marks a fresh job queued before accepting so an immediate d
   await run;
   assert.equal((await h.store.read(h.id)).processing.state, 'ready');
 });
+
+test('an analyze-queued record behind a busy worker is not reset to transcribed by kick and still reaches ready', async (t) => {
+  const h = await queueHarness(t);
+  await h.queue.kick();
+  await h.queue.idle();
+  assert.equal((await h.store.read(h.id)).processing.state, 'transcribed');
+
+  const second = await seedAudioRecord(h.vault, {
+    durationMs: 30000,
+    manifest: { id: 'r-1797325512000-b2b2c3d4' },
+  });
+  await h.queue.kick();
+  await h.queue.idle();
+  assert.equal((await h.store.read(second.id)).processing.state, 'transcribed');
+
+  const gate = deferred();
+  h.state.llm = hangingLlm(gate.promise);
+  const runA = h.queue.requestAnalyze(h.id);
+  await waitState(h.store, h.id, 'analyzing');
+
+  let acceptedB = false;
+  const runB = h.queue.requestAnalyze(second.id, { onAccepted: () => { acceptedB = true; } });
+  await waitUntil(() => acceptedB);
+  assert.equal((await h.store.read(second.id)).processing.state, 'queued');
+  await h.queue.kick();
+  const queuedB = await h.store.read(second.id);
+  assert.equal(queuedB.processing.state, 'queued', 'kick must not convert an analyze-queued record to transcribed');
+
+  gate.resolve();
+  await Promise.all([runA, runB]);
+  await h.queue.idle();
+  const finalB = await h.store.read(second.id);
+  assert.equal(finalB.processing.state, 'ready');
+  assert.equal(finalB.current.analysis, 1);
+});

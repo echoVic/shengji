@@ -178,6 +178,10 @@ export class ProcessingQueue {
 
     if (state === 'queued') {
       if (this.#jobs.has(`${id}|transcribe`)) return;
+      // A record queued for an already-enqueued analysis is not waiting for
+      // transcription: leave its queued state alone so a concurrent kick does
+      // not reset it to transcribed and hide the running analyze from polling.
+      if (this.#jobs.has(`${id}|analyze`)) return;
       const detail = await this.store.detail(id);
       if (detail === null || this.#stopped) return;
       const isText = detail.manifest.inputType === 'text';
