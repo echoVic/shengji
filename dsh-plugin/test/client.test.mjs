@@ -78,6 +78,53 @@ function fixtureItems() {
 }
 
 /**
+ * Task 9 detail payload for one list item: enough of the frozen contract for
+ * the detail view (no transcript or analysis in this shell-level harness).
+ */
+function detailFixture(item) {
+  const isText = item.inputType === 'text';
+  const durationMs = isText ? 0 : Number(item.durationMs) || 0;
+  const chunks = isText ? [] : [{ index: 1, file: 'audio/000001.wav', startMs: 0, durationMs, bytes: 44 + durationMs * 32 }];
+  return {
+    library: {
+      schemaVersion: 1,
+      id: item.id,
+      title: item.title,
+      titleEdited: false,
+      kind: item.kind,
+      tags: Array.isArray(item.tags) ? item.tags.slice() : [],
+      userText: '',
+      createdAt: item.createdAt,
+      updatedAt: item.createdAt,
+      processing: { state: item.state, error: item.error || null },
+      current: { transcript: null, analysis: null },
+    },
+    manifest: {
+      schemaVersion: 1,
+      id: item.id,
+      kindIntent: item.kind,
+      inputType: item.inputType,
+      createdAt: item.createdAt,
+      endedAt: isText ? null : item.createdAt,
+      text: isText ? 'text' : '',
+      recovered: false,
+      audio: isText ? null : {
+        codec: 'pcm_s16le',
+        sampleRateHz: 16000,
+        channels: 1,
+        totalDurationMs: durationMs,
+        chunks,
+      },
+      markers: [],
+      capture: isText ? null : { deviceName: 'test microphone' },
+    },
+    transcript: null,
+    analysis: null,
+    revisions: { transcript: [], analysis: [] },
+  };
+}
+
+/**
  * A small in-memory stand-in for the Host route. Every call is recorded with
  * its method, URL and parsed JSON body.
  */
@@ -148,6 +195,12 @@ function createBackend(initial = {}) {
     if (request.method === 'POST' && action === 'rebuildIndex') {
       if (state.failRebuild) return { status: 500, body: { ok: false, error: { code: 'index_failed', message: state.failRebuild } } };
       return { status: 200, body: { ok: true, count: state.items.length } };
+    }
+    if (request.method === 'GET' && action === 'detail') {
+      const id = parsed.searchParams.get('id');
+      const item = state.items.find((entry) => entry.id === id);
+      if (!item) return { status: 404, body: { ok: false, error: { code: 'not_found', message: 'Record not found.' } } };
+      return { status: 200, body: { ok: true, detail: detailFixture(item) } };
     }
     return { status: 400, body: { ok: false, error: { code: 'unknown_action', message: 'Unknown action: ' + String(action) } } };
   }
@@ -718,7 +771,7 @@ test('type, status and debounced search filters refetch list with the right quer
   assertTheme(inspectTree(rendered));
 });
 
-test('clicking a row opens the detail placeholder and back restores the list', async () => {
+test('clicking a row opens the detail view and back restores the list', async () => {
   const backend = createBackend();
   const { boot, main, tree } = await bootApp('zh', backend);
   const row = elementsOf(tree, (node) => node.props['data-shengji-item'] === 'r-1111111111111-aaaaaaaa')[0];
