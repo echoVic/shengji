@@ -697,3 +697,35 @@ test('kick after stop is a no-op until start() is called again', async (t) => {
   await h.queue.idle();
   assert.equal((await h.store.read(h.id)).processing.state, 'transcribed');
 });
+
+test('requestAnalyze marks a fresh job queued before accepting so an immediate detail read is not stale', async (t) => {
+  const h = await queueHarness(t);
+  await h.queue.kick();
+  await h.queue.idle();
+  assert.equal((await h.store.read(h.id)).processing.state, 'transcribed');
+
+  const seen = [];
+  const originalUpdate = h.store.update.bind(h.store);
+  h.store.update = async (...args) => {
+    const out = await originalUpdate(...args);
+    if (out !== null && out !== undefined) seen.push(out.processing.state);
+    return out;
+  };
+
+  const gate = deferred();
+  h.state.llm = hangingLlm(gate.promise);
+  let accepted = null;
+  const run = h.queue.requestAnalyze(h.id, {
+    onAccepted: () => { accepted = h.store.read(h.id); },
+  });
+  await waitUntil(() => accepted !== null);
+  const atAccept = await accepted;
+  assert.ok(['queued', 'analyzing'].includes(atAccept.processing.state), 'acceptance must not read back the old terminal state: ' + atAccept.processing.state);
+  assert.equal(seen[0], 'queued', 'the record is marked queued before the job starts');
+  await waitUntil(() => seen.includes('analyzing'));
+  assert.ok(seen.includes('analyzing'), 'the job still writes analyzing when it starts');
+
+  gate.resolve(meetingResult());
+  await run;
+  assert.equal((await h.store.read(h.id)).processing.state, 'ready');
+});

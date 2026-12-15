@@ -323,14 +323,23 @@ export class ProcessingQueue {
   }
 
   /**
-   * Enqueue an analysis; state becomes analyzing only when the job starts.
-   * options.onAccepted fires once the job is actually queued.
+   * Enqueue an analysis. A fresh job marks the record queued before it is
+   * accepted (like requestTranscribe), so an immediate detail read never
+   * sees the previous terminal state; state becomes analyzing only when the
+   * job actually starts. options.onAccepted fires once the job is queued.
    */
   async requestAnalyze(id, options = {}) {
     const onAccepted = options && typeof options.onAccepted === 'function' ? options.onAccepted : null;
     if (this.#stopped) return;
     const library = await this.store.read(id);
     if (library === null) return Promise.resolve();
+    if (!this.#jobs.has(`${id}|analyze`)) {
+      const updated = await this.store.update(id, (d) => {
+        d.processing = { state: 'queued', error: null };
+        return d;
+      });
+      if (updated === null) return Promise.resolve();
+    }
     const pending = this.#enqueue(id, 'analyze');
     if (onAccepted) onAccepted();
     return pending;

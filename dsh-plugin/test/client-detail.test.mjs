@@ -211,6 +211,8 @@ function createDetailBackend(initial = {}) {
     deleteBodies: [],
     rebuildBodies: [],
     detailGets: 0,
+    pendingStaleDetails: [],
+    lagAnalyzeState: false,
     failChunk: false,
     setKindConsentErrors: 0,
     analyzeConsentErrors: 0,
@@ -228,6 +230,9 @@ function createDetailBackend(initial = {}) {
     }
     if (request.method === 'GET' && action === 'detail') {
       state.detailGets += 1;
+      if (state.pendingStaleDetails.length > 0) {
+        return { status: 200, body: { ok: true, detail: state.pendingStaleDetails.shift() } };
+      }
       const detail = state.details[parsed.searchParams.get('id')];
       if (!detail) return { status: 404, body: errorBody('not_found', 'Record not found.') };
       return { status: 200, body: { ok: true, detail: structuredClone(detail) } };
@@ -278,6 +283,7 @@ function createDetailBackend(initial = {}) {
       }
       if (consentMissing && body.consent !== true) return { status: 409, body: errorBody('consent_required', 'Explicit consent is required.') };
       if (consentMissing) state.status.settings.analysisConsentAt = '2026-12-15T11:00:00.000Z';
+      if (state.lagAnalyzeState === true) state.pendingStaleDetails.push(structuredClone(detail));
       detail.library.processing.state = 'analyzing';
       detail.library.processing.error = null;
       return { status: 200, body: { ok: true, queued: true } };
@@ -980,6 +986,48 @@ test('reanalyze asks for consent first, posts analyze consent:true, then polls d
   assert.ok(backend.state.detailGets > detailGets, 'polling refetches detail');
   text = textOf(rendered);
   assert.ok(text.includes('团队讨论了定价方案与下一步。'));
+  assertNoMissing(boot);
+});
+
+test('an accepted analyze keeps polling when the first detail GET still returns the old ready state', async () => {
+  const backend = createDetailBackend();
+  backend.state.status.settings.analysisConsentAt = '2026-12-15T10:00:00.000Z';
+  backend.state.lagAnalyzeState = true;
+  const audio = makeFakeAudioContext();
+  const { boot, main, tree } = await openDetail('zh', backend, audio, AUDIO_ID);
+  let rendered = tree;
+  const getsBefore = backend.state.detailGets;
+  buttonText(rendered, '重新解析')[0].props.onClick();
+  rendered = await settle(boot, main);
+  assert.equal(backend.state.analyzeBodies.length, 1);
+  assert.deepEqual(backend.state.analyzeBodies[0], { id: AUDIO_ID });
+  assert.ok(backend.state.detailGets > getsBefore, 'the accepted action immediately re-reads the detail');
+  assert.ok(textOf(rendered).includes('团队讨论了定价方案与下一步。'), 'the stale read still shows the old analysis');
+  assert.ok(!textOf(rendered).includes('整理中'), 'the first GET really returned the old ready state');
+
+  // This is the race: the first detail GET after the POST is stale (state ready)
+  // and must not stop the poll that waits for the accepted job to finish.
+  let poll = [...boot.intervals.values()].find((entry) => entry.ms === 2000);
+  assert.ok(poll, 'polling continues after an accepted analyze even though the first GET still reads ready');
+  poll.callback();
+  rendered = await settle(boot, main);
+  assert.ok(textOf(rendered).includes('整理中'), 'the next poll sees the state become analyzing');
+  assert.ok(textOf(rendered).includes('团队讨论了定价方案与下一步。'), 'old analysis stays visible while analyzing');
+
+  const detail = backend.state.details[AUDIO_ID];
+  detail.library.processing.state = 'ready';
+  detail.analysis = Object.assign({}, detail.analysis, {
+    revision: 2,
+    result: Object.assign({}, detail.analysis.result, { summary: '新的摘要。' }),
+  });
+  poll = [...boot.intervals.values()].find((entry) => entry.ms === 2000);
+  assert.ok(poll, 'polling continues while the detail is analyzing');
+  const getsBeforePoll = backend.state.detailGets;
+  poll.callback();
+  rendered = await settle(boot, main);
+  assert.ok(backend.state.detailGets > getsBeforePoll);
+  assert.ok(textOf(rendered).includes('新的摘要。'), 'the new analysis appears once the poll reads ready');
+  assert.equal([...boot.intervals.values()].filter((entry) => entry.ms === 2000).length, 0, 'polling stops after the new ready result is seen');
   assertNoMissing(boot);
 });
 

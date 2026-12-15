@@ -22,6 +22,7 @@ window.__ModuleLoader__.load({
     const API = 'api/shengji';
     const POLL_MS = 2500;
     const DETAIL_POLL_MS = 2000;
+    const DETAIL_WATCH_MAX_POLLS = 60;
     const DEBOUNCE_MS = 250;
     const ACTIVE_STATES = ['queued', 'transcribing', 'analyzing'];
     const READY_PHASES = ['ready', 'standby', 'waking'];
@@ -1386,6 +1387,7 @@ window.__ModuleLoader__.load({
       const [detailLoading, setDetailLoading] = useState(false);
       const [detailError, setDetailError] = useState(null);
       const [detailReloadKey, setDetailReloadKey] = useState(0);
+      const [detailWatching, setDetailWatching] = useState(false);
       const [detailBusy, setDetailBusy] = useState(false);
       const [detailNotice, setDetailNotice] = useState(null);
       const [detailActionError, setDetailActionError] = useState(null);
@@ -1403,6 +1405,7 @@ window.__ModuleLoader__.load({
       const listSeq = useRef(0);
       const detailSeq = useRef(0);
       const detailDraftId = useRef(null);
+      const detailWatchRef = useRef(null);
       const playerRef = useRef(null);
 
       const fetchStatus = useCallback(() => {
@@ -1493,8 +1496,28 @@ window.__ModuleLoader__.load({
         apiGet('detail', { id: selectedId })
           .then((payload) => {
             if (!active || detailSeq.current !== seq) return;
-            setDetail(payload.detail !== null && payload.detail !== undefined ? payload.detail : null);
+            const nextDetail = payload.detail !== null && payload.detail !== undefined ? payload.detail : null;
+            setDetail(nextDetail);
             setDetailError(null);
+            const watch = detailWatchRef.current;
+            if (watch !== null && nextDetail !== null) {
+              const processing = nextDetail.library !== null && nextDetail.library !== undefined ? nextDetail.library.processing : null;
+              const nextState = processing !== null && processing !== undefined ? processing.state : null;
+              const activeNext = ACTIVE_STATES.indexOf(nextState) >= 0;
+              if (activeNext) watch.sawActive = true;
+              const nextTranscript = nextDetail.transcript !== null && nextDetail.transcript !== undefined ? nextDetail.transcript.revision : null;
+              const nextAnalysis = nextDetail.analysis !== null && nextDetail.analysis !== undefined ? nextDetail.analysis.revision : null;
+              const progressed = nextState !== watch.state
+                || nextTranscript !== watch.transcript || nextAnalysis !== watch.analysis;
+              // A POST accepted by the Host can be followed by a GET that still
+              // reads the previous terminal state (requestAnalyze enqueues
+              // before the job writes state). Only stop watching once the job
+              // has been seen active or the detail actually changed.
+              if (!activeNext && (watch.sawActive || progressed)) {
+                detailWatchRef.current = null;
+                setDetailWatching(false);
+              }
+            }
           })
           .catch((error) => {
             if (!active || detailSeq.current !== seq) return;
@@ -1522,24 +1545,39 @@ window.__ModuleLoader__.load({
       }, [view, detail]);
 
       // While the detail state is queued/transcribing/analyzing, GET detail
-      // every 2000ms (visible page only).
+      // every 2000ms (visible page only). An accepted analyze/setKind also
+      // starts a watch that keeps polling even if the first GET still reads
+      // the previous terminal state (the Host may write analyzing slightly
+      // after accepting the POST).
       useEffect(() => {
         if (view !== 'detail' || detail === null || detail === undefined) return undefined;
         const processing = detail.library !== null && detail.library !== undefined ? detail.library.processing : null;
         const stateValue = processing !== null && processing !== undefined ? processing.state : null;
-        if (ACTIVE_STATES.indexOf(stateValue) < 0) return undefined;
+        const activeState = ACTIVE_STATES.indexOf(stateValue) >= 0;
+        if (!activeState && !detailWatching) return undefined;
         const timer = setInterval(() => {
           if (typeof document !== 'undefined' && document !== null && document.visibilityState === 'hidden') return;
+          const watch = detailWatchRef.current;
+          if (watch !== null) {
+            watch.attempts += 1;
+            if (watch.attempts > DETAIL_WATCH_MAX_POLLS) {
+              detailWatchRef.current = null;
+              setDetailWatching(false);
+              return;
+            }
+          }
           setDetailReloadKey((value) => value + 1);
         }, DETAIL_POLL_MS);
         return () => { clearInterval(timer); };
-      }, [view, detail]);
+      }, [view, detail, detailWatching]);
 
-      // A new record starts with a fresh playback position.
+      // A new record starts with a fresh playback position and no pending watch.
       useEffect(() => {
         setCurrentMs(0);
         setPlayerMode('idle');
         setPlayerError(null);
+        detailWatchRef.current = null;
+        setDetailWatching(false);
       }, [view, selectedId]);
 
       // Unmount (or leave the detail / change record): stop all scheduled
@@ -1794,13 +1832,33 @@ window.__ModuleLoader__.load({
           .then(() => { setDetailBusy(false); });
       };
 
+      /**
+       * After an accepted analyze/setKind the Host may still serve the old
+       * terminal state for a moment (the queue enqueues before writing
+       * analyzing). Remember the base state/revisions and keep the 2000ms
+       * poll running until the detail becomes active or actually changes.
+       */
+      const beginDetailWatch = () => {
+        if (detail === null || detail === undefined) return;
+        const processing = detail.library !== null && detail.library !== undefined ? detail.library.processing : null;
+        detailWatchRef.current = {
+          state: processing !== null && processing !== undefined ? processing.state : null,
+          transcript: detail.transcript !== null && detail.transcript !== undefined ? detail.transcript.revision : null,
+          analysis: detail.analysis !== null && detail.analysis !== undefined ? detail.analysis.revision : null,
+          sawActive: false,
+          attempts: 0,
+        };
+        setDetailWatching(true);
+      };
+
       const sendSetKind = (kind, withConsent) => {
         if (detail === null || detail === undefined) return;
         setDetailBusy(true);
         setDetailActionError(null);
         setDetailNotice(null);
         apiPost('setKind', { id: detail.library.id, kind, consent: withConsent === true })
-          .then(() => {
+          .then((payload) => {
+            if (payload === null || payload === undefined || payload.queued !== false) beginDetailWatch();
             setDetailNotice(t('detail.actionQueued'));
             setDetailReloadKey((value) => value + 1);
           })
@@ -1831,7 +1889,8 @@ window.__ModuleLoader__.load({
           ? { id: detail.library.id, consent: true }
           : { id: detail.library.id };
         apiPost('analyze', body)
-          .then(() => {
+          .then((payload) => {
+            if (payload === null || payload === undefined || payload.queued !== false) beginDetailWatch();
             setDetailNotice(t('detail.actionQueued'));
             setDetailReloadKey((value) => value + 1);
           })
@@ -1862,7 +1921,8 @@ window.__ModuleLoader__.load({
         setDetailActionError(null);
         setDetailNotice(null);
         apiPost('retranscribe', { id: detail.library.id })
-          .then(() => {
+          .then((payload) => {
+            if (payload === null || payload === undefined || payload.queued !== false) beginDetailWatch();
             setDetailNotice(t('detail.actionQueued'));
             setDetailReloadKey((value) => value + 1);
           })
