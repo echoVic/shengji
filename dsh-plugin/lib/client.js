@@ -674,14 +674,10 @@ window.__ModuleLoader__.load({
 
     function localSpeechReady(speech) {
       if (speech === null || speech === undefined || typeof speech !== 'object') return true;
-      if (speech.selected === 'local' && speech.ready === false) return false;
-      if (Array.isArray(speech.providers)) {
-        const local = speech.providers.filter((provider) => provider !== null && provider !== undefined && provider.location === 'host-local');
-        if (local.length > 0) {
-          return local.some((provider) => READY_PHASES.indexOf(String(provider.phase)) >= 0);
-        }
-      }
-      return speech.ready !== false;
+      if (speech.selected === 'local') return speech.ready === true;
+      const providers = Array.isArray(speech.providers) ? speech.providers : [];
+      const local = providers.filter((provider) => provider !== null && provider !== undefined && provider.location === 'host-local');
+      return local.some((provider) => READY_PHASES.indexOf(String(providerPhase(provider))) >= 0);
     }
 
     function badgeStyleFor(state) {

@@ -850,6 +850,27 @@ test('settings view shows read-only vault path, disk usage, providers, issues an
   assertNoMissing(boot);
 });
 
+test('cloud-ready speech with no local provider still shows local recognition unavailable', async () => {
+  const status = fixtureStatus({
+    settings: { schemaVersion: 1, speechProvider: 'cloud', autoAnalyze: false, analysisConsentAt: null },
+    speech: {
+      selected: 'cloud',
+      ready: true,
+      provider: { id: 'deepseek-asr', name: 'DeepSeek ASR', location: 'cloud', phase: 'ready' },
+      providers: [{ id: 'deepseek-asr', name: 'DeepSeek ASR', location: 'cloud', phase: 'ready' }],
+    },
+  });
+  const backend = createBackend({ status });
+  const { boot, main, tree } = await bootApp('zh', backend);
+  findButton(tree, '设置')[0].props.onClick();
+  const rendered = await boot.settle(main.component, {});
+  const text = textOf(rendered);
+  assert.ok(text.includes('本机识别未准备好'), 'no local provider means local is not ready even when cloud is ready');
+  assert.ok(text.includes('不会自动改用云端识别'));
+  assert.equal(text.includes('本机识别已准备好。'), false, 'must not fall back to the cloud ready flag');
+  assertNoMissing(boot);
+});
+
 test('missing vault shows the setup text, issues and a working Recheck button', async () => {
   const status = fixtureStatus({
     vault: { path: '/missing/Vault', exists: false, writable: false, bytes: 0, fileCount: 0 },
