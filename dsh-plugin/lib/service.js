@@ -4,13 +4,17 @@
  * SQLite search index. Later tasks add HTTP/tools methods on top of this.
  */
 import { watch as fsWatch } from 'node:fs';
-import { join } from 'node:path';
+import { readFile } from 'node:fs/promises';
+import { join, resolve, sep } from 'node:path';
 import { RecordStore } from './store.js';
 import { ProcessingQueue } from './queue.js';
-import { reconcileVault } from './intake.js';
-import { readSettings as readSettingsFromDisk } from './settings.js';
+import { reconcileVault, createTextNote as createTextNoteFile } from './intake.js';
+import { readSettings as readSettingsFromDisk, writeSettings } from './settings.js';
 import { SearchIndex, STATUS_GROUPS } from './search.js';
-import { defaultVaultPath, ensureDshLayout, inspectVault } from './vault.js';
+import { defaultVaultPath, ensureDshLayout, inspectVault, diskUsageBytes, recordPaths } from './vault.js';
+import { pickSpeechProvider } from './speech.js';
+import { readModelSelection } from './analysis.js';
+import { ShengjiError } from './errors.js';
 
 function messageOf(error, fallback) {
   if (error && typeof error.message === 'string' && error.message.trim().length > 0) return error.message;
@@ -46,6 +50,18 @@ function recoveredState(library, manifest) {
   return 'queued';
 }
 
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function hasOwn(value, key) {
+  return Object.prototype.hasOwnProperty.call(value, key);
+}
+
+function notFound(id) {
+  return new ShengjiError('not_found', 'Record not found: ' + String(id), 404);
+}
+
 export class ShengjiService {
   #startPromise = null;
   #flight = null;
@@ -65,6 +81,9 @@ export class ShengjiService {
     this.vaultPath = vaultPath;
     this.now = now;
     this.logger = logger;
+    this.speechToText = speechToText;
+    this.llm = llm;
+    this.agentDefaultModel = agentDefaultModel;
     this.watch = watch;
     this.debounceMs = debounceMs;
     this.reconcileIntervalMs = reconcileIntervalMs;
@@ -97,6 +116,48 @@ export class ShengjiService {
   /** Always read settings from disk (never cached). */
   readSettings() {
     return readSettingsFromDisk(this.vaultPath);
+  }
+
+  #nowIso() {
+    const value = this.now();
+    const date = value instanceof Date ? value : new Date(value);
+    if (Number.isNaN(date.getTime())) {
+      throw new ShengjiError('INVALID_CONTRACT', 'now() did not return a valid time', 500);
+    }
+    return date.toISOString();
+  }
+
+  /** Resolve one record detail or throw not_found (also for malformed ids). */
+  async #requireDetail(id) {
+    let detail = null;
+    try {
+      detail = await this.store.detail(id);
+    } catch (error) {
+      if (error && error.code === 'INVALID_RECORD_ID') throw notFound(id);
+      throw error;
+    }
+    if (detail === null) throw notFound(id);
+    return detail;
+  }
+
+  /**
+   * Wait (bounded) until the queue has accepted the submitted work, without
+   * waiting for the job itself to finish. Returns promptly when the queue is
+   * already busy or the submission has settled.
+   */
+  async #waitForQueueAccept(pending) {
+    if (!pending || typeof pending.then !== 'function') return;
+    let settled = false;
+    pending.then(() => { settled = true; }, () => { settled = true; });
+    for (let attempt = 0; attempt < 100 && !settled; attempt += 1) {
+      const outcome = await Promise.race([
+        this.queue.idle().then(() => 'idle'),
+        new Promise((resolveIdle) => { setTimeout(() => resolveIdle('busy'), 2); }),
+      ]);
+      if (settled) return;
+      if (outcome === 'busy') return;
+      await new Promise((resolveTick) => { setTimeout(resolveTick, 0); });
+    }
   }
 
   /**
@@ -221,6 +282,7 @@ export class ShengjiService {
    * offset (>= 0). Returns {total, items}.
    */
   async list(params = {}) {
+    await this.start();
     if (this.vaultIssue === 'vault_missing') return { total: 0, items: [] };
     const p = params && typeof params === 'object' ? params : {};
     const q = typeof p.q === 'string' ? p.q : p.q === undefined || p.q === null ? '' : String(p.q);
@@ -254,10 +316,303 @@ export class ShengjiService {
    * failure was an index failure, and kick the queue. Returns {count}.
    */
   async rebuildIndex() {
+    await this.start();
     if (this.vaultIssue === 'vault_missing') return { count: 0 };
     const count = await this.#reloadIndex({ restore: true });
     await this.queue.kick();
     return { count };
+  }
+
+  /** Full status payload for GET action=status. */
+  async status() {
+    await this.start();
+    const info = await inspectVault(this.vaultPath);
+    let usage = { bytes: 0, files: 0 };
+    if (info.exists) {
+      try { usage = await diskUsageBytes(this.vaultPath); } catch { usage = { bytes: 0, files: 0 }; }
+    }
+    const settings = await this.readSettings();
+    let snapshot = null;
+    try {
+      const speech = this.speechToText();
+      if (speech && typeof speech.snapshot === 'function') snapshot = await speech.snapshot();
+    } catch { snapshot = null; }
+    const providers = [];
+    if (snapshot && Array.isArray(snapshot.providers)) {
+      for (const provider of snapshot.providers) {
+        if (!isPlainObject(provider) || typeof provider.id !== 'string') continue;
+        const phase = provider.preparation && typeof provider.preparation.phase === 'string'
+          ? provider.preparation.phase : 'ready';
+        providers.push({
+          id: provider.id,
+          name: typeof provider.name === 'string' ? provider.name : provider.id,
+          location: provider.location,
+          phase,
+        });
+      }
+    }
+    const picked = pickSpeechProvider(
+      snapshot && Array.isArray(snapshot.providers) ? snapshot : { providers: [] },
+      settings.speechProvider,
+    );
+    const speechView = {
+      selected: settings.speechProvider,
+      ready: picked.ok === true,
+      provider: picked.ok ? picked.provider : null,
+      providers,
+    };
+    let selection = null;
+    try { selection = readModelSelection(this.agentDefaultModel()); } catch { selection = null; }
+    const model = selection && typeof selection.provider === 'string' && typeof selection.model === 'string'
+      ? { provider: selection.provider, model: selection.model }
+      : null;
+    const counts = { total: 0, todo: 0, working: 0, ready: 0, attention: 0 };
+    try {
+      const libs = await this.store.list();
+      counts.total = libs.length;
+      for (const lib of libs) {
+        const state = lib.processing && lib.processing.state;
+        for (const group of ['todo', 'working', 'ready', 'attention']) {
+          if (STATUS_GROUPS[group].includes(state)) counts[group] += 1;
+        }
+      }
+    } catch { /* counts stay at zero when the library cannot be read */ }
+    const issues = [];
+    if (this.report && Array.isArray(this.report.issues)) issues.push(...this.report.issues);
+    if (this.vaultIssue) issues.push({ code: String(this.vaultIssue), message: 'Vault not found: ' + this.vaultPath });
+    if (this.indexIssue) issues.push(this.indexIssue);
+    return {
+      vault: {
+        path: info.path,
+        exists: info.exists === true,
+        writable: info.writable === true,
+        bytes: Number.isFinite(usage.bytes) ? usage.bytes : 0,
+        fileCount: Number.isFinite(usage.files) ? usage.files : 0,
+      },
+      settings,
+      speech: speechView,
+      model,
+      counts,
+      issues: issues.slice(0, 20),
+    };
+  }
+
+  /** Full detail for one record or not_found. */
+  async detail(id) {
+    await this.start();
+    return this.#requireDetail(id);
+  }
+
+  /** Create a text note through the inbox, reconcile and kick; visible on return. */
+  async createTextNote(text) {
+    await this.start();
+    const created = await createTextNoteFile(this.vaultPath, text, { now: this.now });
+    await this.reconcileNow();
+    await this.queue.kick();
+    return { id: created.id };
+  }
+
+  /** Update only user-editable metadata (title/tags/userText) and reindex. */
+  async updateMeta(id, patch) {
+    await this.start();
+    if (!isPlainObject(patch)) {
+      throw new ShengjiError('invalid_meta', 'updateMeta expects an object patch.', 400);
+    }
+    for (const key of Object.keys(patch)) {
+      if (key !== 'title' && key !== 'tags' && key !== 'userText') {
+        throw new ShengjiError('invalid_meta', 'Field is not editable: ' + key, 400);
+      }
+    }
+    let title;
+    if (hasOwn(patch, 'title')) {
+      if (typeof patch.title !== 'string') throw new ShengjiError('invalid_meta', 'title must be a string.', 400);
+      const trimmed = patch.title.trim();
+      if (trimmed.length < 1 || trimmed.length > 120) {
+        throw new ShengjiError('invalid_meta', 'title must be 1-120 characters after trimming.', 400);
+      }
+      title = trimmed;
+    }
+    let tags;
+    if (hasOwn(patch, 'tags')) {
+      if (!Array.isArray(patch.tags)) throw new ShengjiError('invalid_meta', 'tags must be an array of strings.', 400);
+      const cleaned = [];
+      const seen = new Set();
+      for (const raw of patch.tags) {
+        if (typeof raw !== 'string') throw new ShengjiError('invalid_meta', 'tags must be an array of strings.', 400);
+        const tag = raw.trim();
+        if (tag.length < 1 || tag.length > 40) {
+          throw new ShengjiError('invalid_meta', 'each tag must be 1-40 characters after trimming.', 400);
+        }
+        if (seen.has(tag)) continue;
+        seen.add(tag);
+        cleaned.push(tag);
+      }
+      if (cleaned.length > 20) throw new ShengjiError('invalid_meta', 'tags must contain at most 20 unique entries.', 400);
+      tags = cleaned;
+    }
+    let userText;
+    if (hasOwn(patch, 'userText')) {
+      if (typeof patch.userText !== 'string' || patch.userText.length > 100000) {
+        throw new ShengjiError('invalid_meta', 'userText must be a string of at most 100000 characters.', 400);
+      }
+      userText = patch.userText;
+    }
+    const updated = await this.store.update(id, (draft) => {
+      if (title !== undefined) { draft.title = title; draft.titleEdited = true; }
+      if (tags !== undefined) draft.tags = tags;
+      if (userText !== undefined) draft.userText = userText;
+      return draft;
+    });
+    if (updated === null) throw notFound(id);
+    await this.refreshIndex(id);
+    return this.#requireDetail(id);
+  }
+
+  /** Change the template kind and, when content exists, queue a new analysis. */
+  async setKind(id, kind, { consent } = {}) {
+    await this.start();
+    if (kind !== 'meeting' && kind !== 'idea') {
+      throw new ShengjiError('invalid_kind', 'kind must be meeting or idea.', 400);
+    }
+    const detail = await this.#requireDetail(id);
+    if (detail.library.kind === kind) return { queued: false };
+    const hasContent = detail.manifest.inputType === 'text' || detail.transcript !== null;
+    if (hasContent) {
+      const settings = await this.readSettings();
+      if (settings.analysisConsentAt === null) {
+        if (consent !== true) {
+          throw new ShengjiError('consent_required', 'Explicit consent is required before analysis.', 409);
+        }
+        await writeSettings(this.vaultPath, { ...settings, analysisConsentAt: this.#nowIso() });
+      }
+    }
+    const updated = await this.store.update(id, (draft) => { draft.kind = kind; return draft; });
+    if (updated === null) throw notFound(id);
+    await this.refreshIndex(id);
+    if (hasContent) {
+      const pending = this.queue.requestAnalyze(id);
+      await this.#waitForQueueAccept(pending);
+      return { queued: true };
+    }
+    return { queued: false };
+  }
+
+  /** Request analysis (with consent) after checking that content exists. */
+  async requestAnalyze(id, { consent } = {}) {
+    await this.start();
+    const detail = await this.#requireDetail(id);
+    if (detail.manifest.inputType === 'audio' && detail.transcript === null) {
+      throw new ShengjiError('transcript_missing', 'This audio record has no transcript to analyze yet.', 409);
+    }
+    const settings = await this.readSettings();
+    if (settings.analysisConsentAt === null) {
+      if (consent !== true) {
+        throw new ShengjiError('consent_required', 'Explicit consent is required before analysis.', 409);
+      }
+      await writeSettings(this.vaultPath, { ...settings, analysisConsentAt: this.#nowIso() });
+    }
+    const pending = this.queue.requestAnalyze(id);
+    await this.#waitForQueueAccept(pending);
+    return { queued: true };
+  }
+
+  /** Request re-transcription without changing the speech provider setting. */
+  async requestRetranscribe(id) {
+    await this.start();
+    const detail = await this.#requireDetail(id);
+    if (detail.manifest.inputType !== 'audio') {
+      throw new ShengjiError('not_audio', 'Only audio records can be re-transcribed.', 400);
+    }
+    const pending = this.queue.requestTranscribe(id);
+    await this.#waitForQueueAccept(pending);
+    return { queued: true };
+  }
+
+  /** Cancel queue work, delete the record (epoch bump, move to .trash) then drop the index row. */
+  async deleteRecord(id, { confirm } = {}) {
+    await this.start();
+    if (confirm !== true) {
+      throw new ShengjiError('confirmation_required', 'Deletion requires confirm:true.', 400);
+    }
+    try { recordPaths(this.vaultPath, id); } catch (error) {
+      if (error && error.code === 'INVALID_RECORD_ID') throw notFound(id);
+      throw error;
+    }
+    await this.queue.cancel(id);
+    const deleted = await this.store.delete(id);
+    if (!deleted) throw notFound(id);
+    this.index.remove(id);
+    return { deleted: true };
+  }
+
+  /** Patch settings; enabling autoAnalyze without prior consent requires analysisConsent:true. */
+  async updateSettings(patch) {
+    await this.start();
+    if (!isPlainObject(patch)) {
+      throw new ShengjiError('invalid_settings', 'updateSettings expects an object patch.', 400);
+    }
+    for (const key of Object.keys(patch)) {
+      if (key !== 'speechProvider' && key !== 'autoAnalyze' && key !== 'analysisConsent') {
+        throw new ShengjiError('invalid_settings', 'Unknown setting: ' + key, 400);
+      }
+    }
+    const next = { ...(await this.readSettings()) };
+    if (hasOwn(patch, 'speechProvider')) {
+      if (patch.speechProvider !== 'local' && patch.speechProvider !== 'cloud') {
+        throw new ShengjiError('invalid_settings', 'speechProvider must be local or cloud.', 400);
+      }
+      next.speechProvider = patch.speechProvider;
+    }
+    if (hasOwn(patch, 'autoAnalyze')) {
+      if (typeof patch.autoAnalyze !== 'boolean') {
+        throw new ShengjiError('invalid_settings', 'autoAnalyze must be a boolean.', 400);
+      }
+      next.autoAnalyze = patch.autoAnalyze;
+    }
+    if (hasOwn(patch, 'analysisConsent')) {
+      if (typeof patch.analysisConsent !== 'boolean') {
+        throw new ShengjiError('invalid_settings', 'analysisConsent must be a boolean.', 400);
+      }
+      if (patch.analysisConsent === true && next.analysisConsentAt === null) {
+        next.analysisConsentAt = this.#nowIso();
+      }
+    }
+    if (next.autoAnalyze === true && next.analysisConsentAt === null) {
+      throw new ShengjiError('consent_required', 'Enabling autoAnalyze requires explicit analysis consent.', 409);
+    }
+    const settings = await writeSettings(this.vaultPath, next);
+    await this.queue.kick();
+    return settings;
+  }
+
+  /** Read one manifest-listed WAV chunk (never a caller-supplied path). */
+  async audioChunk(id, index) {
+    await this.start();
+    const detail = await this.#requireDetail(id);
+    const manifest = detail.manifest;
+    if (manifest.inputType !== 'audio' || !manifest.audio || !Array.isArray(manifest.audio.chunks)) {
+      throw new ShengjiError('not_found', 'No audio is available for this record.', 404);
+    }
+    const numeric = typeof index === 'number'
+      ? index
+      : (typeof index === 'string' && index.trim() !== '' ? Number(index) : NaN);
+    if (!Number.isInteger(numeric)) throw new ShengjiError('not_found', 'Audio chunk not found.', 404);
+    const chunk = manifest.audio.chunks.find((candidate) => candidate.index === numeric);
+    if (!chunk) throw new ShengjiError('not_found', 'Audio chunk not found.', 404);
+    const paths = recordPaths(this.vaultPath, id);
+    const root = resolve(paths.sourceDir);
+    const file = resolve(root, chunk.file);
+    if (file !== root && !file.startsWith(root + sep)) {
+      throw new ShengjiError('not_found', 'Audio chunk not found.', 404);
+    }
+    try {
+      return await readFile(file);
+    } catch (error) {
+      if (error && (error.code === 'ENOENT' || error.code === 'ENOTDIR')) {
+        throw new ShengjiError('not_found', 'Audio chunk not found.', 404);
+      }
+      throw error;
+    }
   }
 
   /**
@@ -291,9 +646,9 @@ export class ShengjiService {
     this.report = await this.#reconcileCore();
     await this.queue.start();
     try {
-      await this.rebuildIndex();
+      await this.#reloadIndex({ restore: true });
     } catch {
-      // rebuildIndex recorded this.indexIssue; a broken index never blocks start.
+      // #reloadIndex recorded this.indexIssue; a broken index never blocks start.
     }
     await this.queue.kick();
     if (this.watch) this.#installWatcher();
