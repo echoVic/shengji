@@ -399,3 +399,33 @@ test('registerVoiceTools registers exactly the two read-only tools through ctx.e
   registerVoiceTools({ get() { return undefined; }, effect() { called += 1; } }, {});
   assert.equal(called, 0);
 });
+
+test('voice_notes_read transcript JSON budget stops before a whole segment instead of dropping its tail', async (t) => {
+  const vault = await makeVaultTree(t);
+  const ctrl = '\u0001';
+  const textSegment = ctrl.repeat(2000);
+  const segments = Array.from({ length: 10 }, (_, i) => ({
+    index: i, startMs: i * 2000, endMs: i * 2000 + 1500, text: textSegment, speakerId: null,
+  }));
+  await seedIndexable(vault, { id: ID_A, createdAt: localIso(12), title: '控制字符逐字稿', segments, durationMs: 40000 });
+  const service = await startService(t, vault);
+  const { voice_notes_read: read } = createVoiceTools(service);
+
+  const pages = [];
+  let offset = 0;
+  for (let guard = 0; guard < 100; guard += 1) {
+    const value = await read.execute({ id: ID_A, part: 'transcript', offset });
+    assert.ok(JSON.stringify(value).length <= 16000, 'page json length ' + JSON.stringify(value).length);
+    assert.notEqual(value.truncated, true);
+    pages.push(...value.segments);
+    if (value.nextOffset === null) break;
+    assert.ok(value.nextOffset > offset);
+    offset = value.nextOffset;
+  }
+  assert.equal(pages.length, 10);
+  assert.deepEqual(pages.map((segment) => segment.index), [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+  const joined = pages.map((segment) => segment.text).join('');
+  assert.equal(joined.length, 20000);
+  assert.equal(joined, textSegment.repeat(10));
+  assert.ok(pages.every((segment) => segment.text.length === 2000));
+});

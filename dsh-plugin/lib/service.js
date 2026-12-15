@@ -148,16 +148,22 @@ export class ShengjiService {
   async #waitForQueueAccept(pending) {
     if (!pending || typeof pending.then !== 'function') return;
     let settled = false;
-    pending.then(() => { settled = true; }, () => { settled = true; });
+    let failed = false;
+    let failure = null;
+    pending.then(
+      () => { settled = true; },
+      (error) => { settled = true; failed = true; failure = error; },
+    );
     for (let attempt = 0; attempt < 100 && !settled; attempt += 1) {
       const outcome = await Promise.race([
         this.queue.idle().then(() => 'idle'),
         new Promise((resolveIdle) => { setTimeout(() => resolveIdle('busy'), 2); }),
       ]);
-      if (settled) return;
-      if (outcome === 'busy') return;
+      if (settled) break;
+      if (outcome === 'busy') break;
       await new Promise((resolveTick) => { setTimeout(resolveTick, 0); });
     }
+    if (failed) throw failure;
   }
 
   /**

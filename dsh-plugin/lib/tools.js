@@ -224,25 +224,18 @@ function buildAnalysis(detail, id, title) {
   return attachMeta(value, id, title, 'analysis');
 }
 
-function fitTranscriptJsonBudget(result, offset) {
-  let guard = 0;
-  while (JSON.stringify(result).length > TRANSCRIPT_JSON_BUDGET && result.segments.length > 0 && guard < 100) {
-    guard += 1;
-    const current = JSON.stringify(result).length;
-    const last = result.segments[result.segments.length - 1];
-    const ratio = TRANSCRIPT_JSON_BUDGET / current;
-    const nextLength = Math.max(0, Math.min(last.text.length - 1, Math.floor(last.text.length * ratio * 0.9)));
-    last.text = last.text.slice(0, Math.max(0, nextLength));
-    result.truncated = true;
-    if (last.text.length === 0) {
-      result.segments.pop();
-      result.nextOffset = result.segments.length === 0 ? null : offset + result.segments.length;
-      result.range = result.segments.length > 0
-        ? { startMs: result.segments[0].startMs, endMs: result.segments[result.segments.length - 1].endMs }
-        : null;
-    }
-  }
-  return result;
+function transcriptPageValue(segments, offset, totalSegments, truncated) {
+  const value = {
+    segments,
+    offset,
+    totalSegments,
+    nextOffset: offset + segments.length >= totalSegments ? null : offset + segments.length,
+    range: segments.length > 0
+      ? { startMs: segments[0].startMs, endMs: segments[segments.length - 1].endMs }
+      : null,
+  };
+  if (truncated) value.truncated = true;
+  return value;
 }
 
 function buildTranscript(detail, args, id, title) {
@@ -264,26 +257,41 @@ function buildTranscript(detail, args, id, title) {
   for (let i = offset; i < totalSegments && selected.length < limit; i += 1) {
     const segment = all[i];
     let text = typeof segment.text === 'string' ? segment.text : '';
+    let partial = false;
     if (used + text.length > TRANSCRIPT_CHAR_BUDGET) {
       if (selected.length > 0) break;
       text = text.slice(0, TRANSCRIPT_CHAR_BUDGET);
-      truncated = true;
+      partial = true;
     }
-    used += text.length;
-    selected.push({ index: segment.index, startMs: segment.startMs, endMs: segment.endMs, text });
+    let candidate = { index: segment.index, startMs: segment.startMs, endMs: segment.endMs, text };
+    let candidateValue = transcriptPageValue(
+      [...selected, candidate], offset, totalSegments, truncated || partial,
+    );
+    if (JSON.stringify(candidateValue).length > TRANSCRIPT_JSON_BUDGET) {
+      if (selected.length > 0) break;
+      // JSON escaping can expand a 6000-char segment beyond the output budget
+      // on its own. Shrink only this first segment enough to fit; this is the
+      // same single-segment partial-return fallback as the 6000-char cap, and
+      // nextOffset still advances past exactly the returned segment count.
+      let low = 0;
+      let high = text.length;
+      while (low < high) {
+        const mid = Math.ceil((low + high) / 2);
+        const probe = { ...candidate, text: text.slice(0, mid) };
+        const probeValue = transcriptPageValue([probe], offset, totalSegments, true);
+        if (JSON.stringify(probeValue).length <= TRANSCRIPT_JSON_BUDGET) low = mid;
+        else high = mid - 1;
+      }
+      text = text.slice(0, low);
+      candidate = { ...candidate, text };
+      partial = true;
+    }
+    if (partial) truncated = true;
+    used += candidate.text.length;
+    selected.push(candidate);
+    if (partial) break;
   }
-  const nextOffset = offset + selected.length >= totalSegments ? null : offset + selected.length;
-  const value = {
-    segments: selected,
-    offset,
-    totalSegments,
-    nextOffset,
-    range: selected.length > 0
-      ? { startMs: selected[0].startMs, endMs: selected[selected.length - 1].endMs }
-      : null,
-  };
-  if (truncated) value.truncated = true;
-  fitTranscriptJsonBudget(value, offset);
+  const value = transcriptPageValue(selected, offset, totalSegments, truncated);
   return attachMeta(value, id, title, 'transcript');
 }
 

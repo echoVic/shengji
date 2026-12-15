@@ -537,3 +537,37 @@ test('POST rebuildIndex returns the rebuilt record count', async (t) => {
   assert.equal(body.ok, true);
   assert.equal(body.count, 1);
 });
+
+test('queue submission rejections are not reported as queued success', async (t) => {
+  const vault = await makeVaultTree(t);
+  const service = makeService(t, { vaultPath: vault, now: () => FIXED_NOW });
+  const handler = createHttpHandler(service);
+
+  const created = await handler(makeRequest('POST', { action: 'createTextNote' }, { text: '提交失败回归便签' }));
+  const { id } = await created.json();
+  const failure = new Error('queue submission rejected');
+  service.queue.requestAnalyze = () => Promise.reject(failure);
+
+  await assert.rejects(() => service.requestAnalyze(id, { consent: true }), /queue submission rejected/);
+  let response = await handler(makeRequest('POST', { action: 'analyze' }, { id }));
+  assert.equal(response.status, 500);
+  let body = await response.json();
+  assert.equal(body.ok, false);
+  assert.equal(body.error.code, 'internal_error');
+
+  await assert.rejects(() => service.setKind(id, 'meeting', { consent: true }), /queue submission rejected/);
+  response = await handler(makeRequest('POST', { action: 'setKind' }, { id, kind: 'idea', consent: true }));
+  assert.equal(response.status, 500);
+  assert.equal((await response.json()).ok, false);
+
+  const audio = await seedAudioRecord(vault, {
+    durationMs: 1000,
+    manifest: { id: 'r-1797325512000-00e0e0e0' },
+    library: { processing: { state: 'needs_setup', error: { step: 'transcribe', code: 'speech_unavailable', message: 'no speech' } } },
+  });
+  service.queue.requestTranscribe = () => Promise.reject(failure);
+  await assert.rejects(() => service.requestRetranscribe(audio.id), /queue submission rejected/);
+  response = await handler(makeRequest('POST', { action: 'retranscribe' }, { id: audio.id }));
+  assert.equal(response.status, 500);
+  assert.equal((await response.json()).ok, false);
+});
