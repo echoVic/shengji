@@ -54,7 +54,9 @@ test('text manifest contract and audio manifest field checks', () => {
   const sum = audioManifest(); sum.audio.totalDurationMs = 42346;
   assert.throws(() => assertManifest(sum), (e) => e.code === 'INVALID_CONTRACT');
   const boundary = audioManifest(); boundary.markers[0].atMs = boundary.audio.totalDurationMs;
-  assert.throws(() => assertManifest(boundary), (e) => e.code === 'INVALID_CONTRACT');
+  assert.doesNotThrow(() => assertManifest(boundary));
+  const pastBoundary = audioManifest(); pastBoundary.markers[0].atMs = pastBoundary.audio.totalDurationMs + 1;
+  assert.throws(() => assertManifest(pastBoundary), (e) => e.code === 'INVALID_CONTRACT');
   const codec = audioManifest(); codec.audio.codec = 'opus';
   assert.throws(() => assertManifest(codec), (e) => e.code === 'INVALID_CONTRACT');
   const bool = audioManifest(); bool.recovered = 'false';

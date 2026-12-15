@@ -100,7 +100,7 @@ export function assertManifest(value) {
     const path = `manifest.markers[${i}]`;
     if (!isObject(marker)) invalid(`${path} must be an object`);
     checkInteger(marker.atMs, `${path}.atMs`, { min: 0 });
-    if (marker.atMs >= audio.totalDurationMs) invalid(`${path}.atMs must be inside the duration`);
+    if (marker.atMs > audio.totalDurationMs) invalid(`${path}.atMs must be within 0..${audio.totalDurationMs}`);
     if (typeof marker.text !== 'string') invalid(`${path}.text must be a string`);
   }
   return value;
