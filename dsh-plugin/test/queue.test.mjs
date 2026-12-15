@@ -547,3 +547,153 @@ test('transcription pins the provider from settings.speechProvider', async (t) =
   const transcript = await h.store.readTranscript(h.id);
   assert.deepEqual(transcript.provider, { id: 'deepseek-asr', location: 'cloud' });
 });
+
+test('cancel during the final transcribed update writes no terminal state or onChanged', async (t) => {
+  const h = await queueHarness(t);
+  const speechGate = deferred();
+  h.state.speech = {
+    snapshot: () => localSnapshot(),
+    resolve: (request) => ({ providerId: request.providerId, language: request.language, audio: request.audio }),
+    async transcribe() { await speechGate.promise; return { text: '迟到的转写' }; },
+  };
+  const originalUpdate = h.store.update.bind(h.store);
+  const gate = deferred();
+  let intercepted = false;
+  h.store.update = async (id, mutate, opts) => {
+    if (!intercepted) {
+      const snapshot = await h.store.read(id);
+      const preview = await mutate(structuredClone(snapshot));
+      if (preview && preview.processing && preview.processing.state === 'transcribed') {
+        intercepted = true;
+        await gate.promise;
+      }
+    }
+    return originalUpdate(id, mutate, opts);
+  };
+
+  const kicked = h.queue.kick();
+  await waitUntil(async () => (await h.store.read(h.id)).processing.state === 'transcribing');
+  speechGate.resolve();
+  await waitUntil(() => intercepted, 2000);
+
+  await h.queue.cancel(h.id);
+  let lib = await h.store.read(h.id);
+  assert.equal(lib.processing.state, 'transcribing');
+  assert.equal(lib.current.transcript, null);
+  assert.equal(h.state.changed.includes(h.id), false);
+
+  gate.resolve();
+  await sleep(30);
+  lib = await h.store.read(h.id);
+  assert.equal(lib.processing.state, 'transcribing');
+  assert.equal(lib.current.transcript, null);
+  assert.equal(h.state.changed.includes(h.id), false);
+  await kicked;
+});
+
+test('cancel during the final analysis update writes no terminal state or onChanged', async (t) => {
+  const h = await queueHarness(t);
+  await h.queue.kick();
+  await h.queue.idle();
+  h.state.changed.length = 0;
+  assert.equal((await h.store.read(h.id)).processing.state, 'transcribed');
+
+  const llmGate = deferred();
+  h.state.llm = {
+    stream() {
+      return (async function* () {
+        await llmGate.promise;
+        yield { type: 'text-delta', text: JSON.stringify(meetingResult()) };
+        yield { type: 'finish', reason: { kind: 'stop' } };
+      })();
+    },
+  };
+
+  const originalUpdate = h.store.update.bind(h.store);
+  const gate = deferred();
+  let intercepted = false;
+  h.store.update = async (id, mutate, opts) => {
+    if (!intercepted) {
+      const snapshot = await h.store.read(id);
+      const preview = await mutate(structuredClone(snapshot));
+      if (preview && preview.processing && preview.processing.state === 'ready') {
+        intercepted = true;
+        await gate.promise;
+      }
+    }
+    return originalUpdate(id, mutate, opts);
+  };
+
+  const run = h.queue.requestAnalyze(h.id);
+  await waitUntil(async () => (await h.store.read(h.id)).processing.state === 'analyzing');
+  llmGate.resolve();
+  await waitUntil(() => intercepted, 2000);
+
+  await h.queue.cancel(h.id);
+  let lib = await h.store.read(h.id);
+  assert.equal(lib.processing.state, 'analyzing');
+  assert.equal(lib.current.analysis, null);
+  assert.equal(h.state.changed.includes(h.id), false);
+
+  gate.resolve();
+  await sleep(30);
+  lib = await h.store.read(h.id);
+  assert.equal(lib.processing.state, 'analyzing');
+  assert.equal(lib.current.analysis, null);
+  assert.equal(h.state.changed.includes(h.id), false);
+  await run;
+});
+
+test('abort arriving right after the final update suppresses onChanged and kick', async (t) => {
+  const h = await queueHarness(t);
+  const originalUpdate = h.store.update.bind(h.store);
+  let cancelled = false;
+  h.store.update = async (id, mutate, opts) => {
+    const result = await originalUpdate(id, mutate, opts);
+    if (!cancelled && result && result.processing && result.processing.state === 'transcribed') {
+      cancelled = true;
+      void h.queue.cancel(id);
+    }
+    return result;
+  };
+  await h.queue.kick();
+  await sleep(50);
+  const lib = await h.store.read(h.id);
+  assert.equal(lib.processing.state, 'transcribed');
+  assert.equal(lib.current.transcript, 1);
+  assert.equal(h.state.changed.includes(h.id), false);
+});
+
+test('stop during an in-flight kick prevents enqueue and starting work', async (t) => {
+  const h = await queueHarness(t);
+  const gate = deferred();
+  h.queue.readSettings = async () => {
+    await gate.promise;
+    return { ...DEFAULT_SETTINGS };
+  };
+  const kicked = h.queue.kick();
+  await sleep(10);
+  const stopping = h.queue.stop();
+  gate.resolve();
+  await stopping;
+  await kicked;
+  await sleep(100);
+  assert.equal(h.state.speech.calls.length, 0);
+  assert.equal(h.state.changed.length, 0);
+  const lib = await h.store.read(h.id);
+  assert.equal(lib.processing.state, 'queued');
+  assert.equal(lib.current.transcript, null);
+});
+
+test('kick after stop is a no-op until start() is called again', async (t) => {
+  const h = await queueHarness(t);
+  await h.queue.stop();
+  await h.queue.kick();
+  await h.queue.idle();
+  await sleep(20);
+  assert.equal(h.state.speech.calls.length, 0);
+  assert.equal((await h.store.read(h.id)).processing.state, 'queued');
+  await h.queue.start();
+  await h.queue.idle();
+  assert.equal((await h.store.read(h.id)).processing.state, 'transcribed');
+});

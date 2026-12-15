@@ -34,6 +34,7 @@ export class ProcessingQueue {
   #idleWaiters = [];
   #kickTail = Promise.resolve();
   #kickPending = 0;
+  #stopped = false;
 
   constructor({
     store,
@@ -82,6 +83,7 @@ export class ProcessingQueue {
 
   /** Recover interrupted states, then kick the queue to resume work. */
   async start() {
+    this.#stopped = false;
     const libs = await this.store.list();
     for (const lib of libs) {
       if (lib.processing.state === 'transcribing') {
@@ -101,8 +103,14 @@ export class ProcessingQueue {
     await this.kick();
   }
 
-  /** Abort the active job, drop pending jobs and wait for the abort to settle. */
+  /**
+   * Stop accepting work: abort the active job, drop pending jobs, wait for the
+   * abort to settle and for any in-flight kick scan to finish. While stopped,
+   * kick() is a no-op and #enqueue/#pump refuse to start work; start() clears
+   * the flag again.
+   */
   async stop() {
+    this.#stopped = true;
     const pending = this.#queue.splice(0);
     for (const job of pending) {
       if (this.#jobs.get(job.key) === job) this.#jobs.delete(job.key);
@@ -114,6 +122,7 @@ export class ProcessingQueue {
       active.controller?.abort();
       await active.done;
     }
+    await this.#kickTail;
     this.#checkIdle();
   }
 
@@ -122,6 +131,7 @@ export class ProcessingQueue {
    * so concurrent callers cannot double-scan the same state.
    */
   kick() {
+    if (this.#stopped) return Promise.resolve();
     this.#kickPending += 1;
     const run = this.#kickTail.then(() => this.#kickOnce()).catch((error) => {
       this.#logFailure({ step: 'queue', code: codeOf(error, 'kick_failed') });
@@ -134,6 +144,7 @@ export class ProcessingQueue {
   }
 
   async #kickOnce() {
+    if (this.#stopped) return;
     let settings;
     try {
       settings = await this.readSettings();
@@ -141,6 +152,7 @@ export class ProcessingQueue {
       this.#logFailure({ step: 'settings', code: codeOf(error, 'settings_unavailable') });
       return;
     }
+    if (this.#stopped) return;
     let libs;
     try {
       libs = await this.store.list();
@@ -148,7 +160,9 @@ export class ProcessingQueue {
       this.#logFailure({ step: 'queue', code: codeOf(error, 'list_failed') });
       return;
     }
+    if (this.#stopped) return;
     for (const lib of libs) {
+      if (this.#stopped) return;
       try {
         await this.#kickOne(lib, settings);
       } catch (error) {
@@ -158,36 +172,39 @@ export class ProcessingQueue {
   }
 
   async #kickOne(lib, settings) {
+    if (this.#stopped) return;
     const id = lib.id;
     let state = lib.processing.state;
 
     if (state === 'queued') {
       if (this.#jobs.has(`${id}|transcribe`)) return;
       const detail = await this.store.detail(id);
-      if (detail === null) return;
+      if (detail === null || this.#stopped) return;
       const isText = detail.manifest.inputType === 'text';
       if (isText || lib.current.transcript !== null) {
         const updated = await this.store.update(id, (d) => {
-          if (d.processing.state !== 'queued') return false;
+          if (this.#stopped || d.processing.state !== 'queued') return false;
           d.processing = { state: 'transcribed', error: null };
           return d;
         });
         if (updated === null) return;
         state = 'transcribed';
         const notified = await this.#notifyChanged(id, undefined);
-        if (!notified) return;
+        if (!notified || this.#stopped) return;
       } else {
         this.#enqueue(id, 'transcribe');
         return;
       }
     }
 
+    if (this.#stopped) return;
     if (state === 'transcribed' && settings.autoAnalyze === true && settings.analysisConsentAt !== null) {
       if (!this.#jobs.has(`${id}|analyze`)) this.#enqueue(id, 'analyze');
     }
   }
 
   #enqueue(id, type) {
+    if (this.#stopped) return Promise.resolve();
     const key = `${id}|${type}`;
     const existing = this.#jobs.get(key);
     if (existing) return existing.promise;
@@ -203,7 +220,7 @@ export class ProcessingQueue {
   }
 
   #pump() {
-    if (this.#active) return;
+    if (this.#stopped || this.#active) return;
     const job = this.#queue.shift();
     if (!job) {
       this.#checkIdle();
@@ -288,6 +305,7 @@ export class ProcessingQueue {
 
   /** Set queued (clearing error) and enqueue a transcription. Resolves when the job ends. */
   async requestTranscribe(id) {
+    if (this.#stopped) return;
     await this.cancel(id);
     const updated = await this.store.update(id, (d) => {
       d.processing = { state: 'queued', error: null };
@@ -299,28 +317,33 @@ export class ProcessingQueue {
 
   /** Enqueue an analysis; state becomes analyzing only when the job starts. */
   async requestAnalyze(id) {
+    if (this.#stopped) return;
     const library = await this.store.read(id);
     if (library === null) return Promise.resolve();
     return this.#enqueue(id, 'analyze');
   }
 
-  async #notifyChangedQuietly(id) {
+  async #notifyChangedQuietly(id, signal) {
+    if (signal && signal.aborted) return;
     try {
       await this.onChanged(id);
     } catch {
+      if (signal && signal.aborted) return;
       this.#logFailure({ id, step: 'index', code: 'index_failed' });
     }
   }
 
-  async #notifyChanged(id, epoch) {
+  async #notifyChanged(id, epoch, signal) {
     try {
       await this.onChanged(id);
       return true;
     } catch (error) {
+      if (signal && signal.aborted) return false;
       const message = messageOf(error, 'Index update failed.');
       this.#logFailure({ id, step: 'index', code: 'index_failed' });
       try {
         await this.store.update(id, (d) => {
+          if (signal && signal.aborted) return false;
           d.processing = { state: 'failed', error: { step: 'index', code: 'index_failed', message } };
           return d;
         }, { epoch });
@@ -331,26 +354,27 @@ export class ProcessingQueue {
     }
   }
 
-  async #failTranscribe(id, epoch, error) {
+  async #failTranscribe(id, epoch, error, signal) {
     const setup = error instanceof SetupRequiredError;
     const code = codeOf(error, setup ? 'setup_required' : 'speech_failed');
     const message = messageOf(error, setup ? 'Speech recognition setup required.' : 'Speech transcription failed.');
     this.#logFailure({ id, step: 'transcribe', code });
     try {
       const updated = await this.store.update(id, (d) => {
+        if (signal && signal.aborted) return false;
         d.processing = {
           state: setup ? 'needs_setup' : 'failed',
           error: { step: 'transcribe', code, message },
         };
         return d;
       }, { epoch });
-      if (updated !== null) await this.#notifyChangedQuietly(id);
+      if (updated !== null) await this.#notifyChangedQuietly(id, signal);
     } catch (writeError) {
       this.#logFailure({ id, step: 'transcribe', code: codeOf(writeError, 'failed_write') });
     }
   }
 
-  async #failAnalyze(id, epoch, error) {
+  async #failAnalyze(id, epoch, error, signal) {
     const setup = error instanceof SetupRequiredError;
     let code = 'analysis_failed';
     if (setup) code = codeOf(error, 'model_unavailable');
@@ -359,13 +383,14 @@ export class ProcessingQueue {
     this.#logFailure({ id, step: 'analyze', code });
     try {
       const updated = await this.store.update(id, (d) => {
+        if (signal && signal.aborted) return false;
         d.processing = {
           state: setup ? 'needs_setup' : 'failed',
           error: { step: 'analyze', code, message },
         };
         return d;
       }, { epoch });
-      if (updated !== null) await this.#notifyChangedQuietly(id);
+      if (updated !== null) await this.#notifyChangedQuietly(id, signal);
     } catch (writeError) {
       this.#logFailure({ id, step: 'analyze', code: codeOf(writeError, 'failed_write') });
     }
@@ -376,6 +401,7 @@ export class ProcessingQueue {
     const epoch = this.store.epoch(id);
     try {
       const started = await this.store.update(id, (d) => {
+        if (signal.aborted) return false;
         d.processing = { state: 'transcribing', error: null };
         return d;
       }, { epoch });
@@ -412,17 +438,21 @@ export class ProcessingQueue {
       if (signal.aborted || this.store.epoch(id) !== epoch) return;
 
       const completed = await this.store.update(id, (d) => {
+        if (signal.aborted) return false;
         d.current.transcript = revision;
         d.processing = { state: 'transcribed', error: null };
         return d;
       }, { epoch });
       if (completed === null) return;
+      if (signal.aborted || this.store.epoch(id) !== epoch) return;
 
-      await this.#notifyChanged(id, epoch);
+      await this.#notifyChanged(id, epoch, signal);
+      if (signal.aborted || this.store.epoch(id) !== epoch) return;
       await this.kick();
     } catch (error) {
       if (signal.aborted) return;
-      await this.#failTranscribe(id, epoch, error);
+      await this.#failTranscribe(id, epoch, error, signal);
+      if (signal.aborted || this.store.epoch(id) !== epoch) return;
       await this.kick();
     }
   }
@@ -432,6 +462,7 @@ export class ProcessingQueue {
     const epoch = this.store.epoch(id);
     try {
       const started = await this.store.update(id, (d) => {
+        if (signal.aborted) return false;
         d.processing = { state: 'analyzing', error: null };
         return d;
       }, { epoch });
@@ -475,6 +506,7 @@ export class ProcessingQueue {
         : '';
       const newTags = Array.isArray(outcome.result.tags) ? [...outcome.result.tags] : [];
       const updated = await this.store.update(id, (d) => {
+        if (signal.aborted) return false;
         if (d.titleEdited === false && suggestion.length > 0) d.title = suggestion;
         if (previewTags === null) {
           if (d.tags.length === 0) d.tags = [...newTags];
@@ -486,12 +518,15 @@ export class ProcessingQueue {
         return d;
       }, { epoch });
       if (updated === null) return;
+      if (signal.aborted || this.store.epoch(id) !== epoch) return;
 
-      await this.#notifyChanged(id, epoch);
+      await this.#notifyChanged(id, epoch, signal);
+      if (signal.aborted || this.store.epoch(id) !== epoch) return;
       await this.kick();
     } catch (error) {
       if (signal.aborted) return;
-      await this.#failAnalyze(id, epoch, error);
+      await this.#failAnalyze(id, epoch, error, signal);
+      if (signal.aborted || this.store.epoch(id) !== epoch) return;
       await this.kick();
     }
   }
