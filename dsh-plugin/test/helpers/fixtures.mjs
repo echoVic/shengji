@@ -1,6 +1,10 @@
 // Shared test fixtures for the frozen Shengji v1 contract.
 // Defaults mirror contracts/fixtures/*.json exactly; see test/fixtures.md.
 
+import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
 const MEETING_MANIFEST = {
   schemaVersion: 1,
   id: 'r-1797325512000-a1b2c3d4',
@@ -123,4 +127,71 @@ export function analysisDoc(overrides = {}) {
     result: meetingResult(),
   };
   return { ...base, ...overrides };
+}
+
+// --- Vault tree and intake seed helpers (Task 2) ---
+
+export const VAULT_LAYOUT_DIRS = Object.freeze(['library', 'index', '.state', '.tmp', '.trash', 'inbox']);
+
+// Creates a fresh temp vault with the six DSH layout directories, registers
+// cleanup on the node:test context when provided, and returns the vault path.
+export async function makeVaultTree(t, { layout = true } = {}) {
+  const vault = await mkdtemp(join(tmpdir(), 'shengji-vault-'));
+  if (layout) {
+    for (const name of VAULT_LAYOUT_DIRS) await mkdir(join(vault, name), { mode: 0o700 });
+  }
+  if (t && typeof t.after === 'function') {
+    t.after(() => rm(vault, { recursive: true, force: true }));
+  }
+  return vault;
+}
+
+// A meeting manifest that always renders as 16:05 in the host's local zone,
+// independent of the machine timezone running the tests.
+export function localMeetingManifest(overrides = {}) {
+  const local = new Date(2026, 11, 15, 16, 5, 12);
+  const ms = String(local.getTime()).padStart(13, '0');
+  return audioManifest({ id: `r-${ms}-a1b2c3d4`, createdAt: local.toISOString(), ...overrides });
+}
+
+export async function seedEmptyVault(t) {
+  const vault = await makeVaultTree(t);
+  return { vault };
+}
+
+function meetingSeed(vault, manifest) {
+  const id = manifest.id;
+  return {
+    vault,
+    id,
+    manifest,
+    inbox: join(vault, 'inbox'),
+    inboxDir: join(vault, 'inbox', id),
+    inboxManifestPath: join(vault, 'inbox', id, 'manifest.json'),
+    libraryDir: join(vault, 'library', id),
+    libraryPath: join(vault, 'library', id, 'library.json'),
+    sourceDir: join(vault, 'library', id, 'source'),
+    sourceManifestPath: join(vault, 'library', id, 'source', 'manifest.json'),
+  };
+}
+
+export async function seedInboxMeeting(t, { manifest = localMeetingManifest() } = {}) {
+  const vault = await makeVaultTree(t);
+  const seed = meetingSeed(vault, manifest);
+  await mkdir(seed.inboxDir, { recursive: true, mode: 0o700 });
+  await writeFile(seed.inboxManifestPath, JSON.stringify(manifest, null, 2) + '\n', { mode: 0o600 });
+  return seed;
+}
+
+export async function seedHalfMovedMeeting(t, { manifest = localMeetingManifest() } = {}) {
+  const vault = await makeVaultTree(t);
+  const seed = meetingSeed(vault, manifest);
+  await mkdir(seed.sourceDir, { recursive: true, mode: 0o700 });
+  await writeFile(seed.sourceManifestPath, JSON.stringify(manifest, null, 2) + '\n', { mode: 0o600 });
+  return seed;
+}
+
+export async function seedInboxWithSchema(t, schemaVersion) {
+  const manifest = audioManifest({ schemaVersion });
+  return seedInboxMeeting(t, { manifest });
 }
