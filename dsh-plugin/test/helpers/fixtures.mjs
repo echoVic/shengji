@@ -4,6 +4,7 @@
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { makePcm, manifestForPcm, writeChunkedAudio } from './pcm.mjs';
 
 const MEETING_MANIFEST = {
   schemaVersion: 1,
@@ -194,4 +195,116 @@ export async function seedHalfMovedMeeting(t, { manifest = localMeetingManifest(
 export async function seedInboxWithSchema(t, schemaVersion) {
   const manifest = audioManifest({ schemaVersion });
   return seedInboxMeeting(t, { manifest });
+}
+
+
+// --- RecordStore / ProcessingQueue / ShengjiService fixtures (Task 5) ---
+
+/** Build a minimal valid library.json for a manifest. */
+export function libraryDocFor(manifest, overrides = {}) {
+  const isText = manifest.inputType === 'text';
+  const base = {
+    schemaVersion: 1,
+    id: manifest.id,
+    title: isText
+      ? '文字便签 · 12月15日 17:10'
+      : manifest.kindIntent === 'meeting'
+        ? '会议录音 · 12月15日 16:05'
+        : '灵感 · 12月15日 16:05',
+    titleEdited: false,
+    kind: manifest.kindIntent,
+    tags: [],
+    userText: isText ? manifest.text : '',
+    createdAt: manifest.createdAt,
+    updatedAt: manifest.createdAt,
+    processing: { state: 'queued', error: null },
+    current: { transcript: null, analysis: null },
+  };
+  return { ...base, ...overrides };
+}
+
+/** Seed an audio record directly into an existing vault's library/. */
+export async function seedAudioRecord(vault, {
+  durationMs = 30000,
+  manifest: manifestOverrides = {},
+  library: libraryOverrides = {},
+} = {}) {
+  const pcm = makePcm(durationMs);
+  const manifest = { ...manifestForPcm(pcm), ...manifestOverrides };
+  const id = manifest.id;
+  const dir = join(vault, 'library', id);
+  const sourceDir = join(dir, 'source');
+  await mkdir(sourceDir, { recursive: true, mode: 0o700 });
+  await writeFile(join(sourceDir, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n', { mode: 0o600 });
+  await writeChunkedAudio(sourceDir, manifest, pcm);
+  const library = libraryDocFor(manifest, libraryOverrides);
+  await writeFile(join(dir, 'library.json'), JSON.stringify(library, null, 2) + '\n', { mode: 0o600 });
+  return { id, manifest, library, pcm, dir, sourceDir };
+}
+
+/** Seed a text record directly into an existing vault's library/. */
+export async function seedTextRecord(vault, {
+  manifest: manifestOverrides = {},
+  library: libraryOverrides = {},
+} = {}) {
+  const manifest = { ...textManifest(), ...manifestOverrides };
+  const id = manifest.id;
+  const dir = join(vault, 'library', id);
+  const sourceDir = join(dir, 'source');
+  await mkdir(sourceDir, { recursive: true, mode: 0o700 });
+  await writeFile(join(sourceDir, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n', { mode: 0o600 });
+  const library = libraryDocFor(manifest, libraryOverrides);
+  await writeFile(join(dir, 'library.json'), JSON.stringify(library, null, 2) + '\n', { mode: 0o600 });
+  return { id, manifest, library, dir, sourceDir };
+}
+
+/** Seed a complete audio inbox entry (manifest + WAV chunks) into a vault. */
+export async function seedInboxAudio(vault, { durationMs = 1000, manifest: manifestOverrides = {} } = {}) {
+  const pcm = makePcm(durationMs);
+  const manifest = { ...manifestForPcm(pcm), ...manifestOverrides };
+  const id = manifest.id;
+  const dir = join(vault, 'inbox', id);
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  await writeFile(join(dir, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n', { mode: 0o600 });
+  await writeChunkedAudio(dir, manifest, pcm);
+  return { id, manifest, dir, pcm };
+}
+
+/** A minimal speechToText service double (snapshot/resolve/transcribe). */
+export function fakeSpeechService({ text = '文本', snapshot } = {}) {
+  const calls = [];
+  return {
+    calls,
+    snapshot() {
+      return structuredClone(snapshot ?? {
+        providers: [{
+          id: 'sensevoice-local', name: 'SenseVoice', location: 'host-local', preparation: { phase: 'ready' },
+        }],
+      });
+    },
+    resolve(request) {
+      return { providerId: request.providerId, language: request.language, audio: request.audio };
+    },
+    async transcribe(spec, signal) {
+      calls.push({ spec, signal });
+      return typeof text === 'function' ? { text: text(calls.length) } : { text };
+    },
+  };
+}
+
+export function deferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+}
+
+export async function waitUntil(predicate, timeoutMs = 2000, stepMs = 10) {
+  const start = Date.now();
+  for (;;) {
+    const value = await predicate();
+    if (value) return value;
+    if (Date.now() - start > timeoutMs) throw new Error('waitUntil timed out');
+    await new Promise((resolve) => setTimeout(resolve, stepMs));
+  }
 }
