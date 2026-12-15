@@ -161,9 +161,24 @@ export class ShengjiService {
     }
   }
 
+  /**
+   * Drop details whose record no longer exists. The store snapshot is taken
+   * across awaits, so a delete that landed meanwhile must not be written
+   * back into the index by this rebuild.
+   */
+  async #liveDetails(details) {
+    try {
+      const liveIds = new Set(await this.store.listIds());
+      return details.filter((detail) => liveIds.has(detail.library.id));
+    } catch {
+      return details;
+    }
+  }
+
   async #reloadIndex({ restore = false } = {}) {
     try {
-      const { details, issues } = await this.#collectDetailsForIndex();
+      const { details: snapshot, issues } = await this.#collectDetailsForIndex();
+      let details = await this.#liveDetails(snapshot);
       const count = this.index.rebuild(details);
       let restoredAny = false;
       if (restore) {
@@ -182,7 +197,10 @@ export class ShengjiService {
             restoredAny = true;
           }
         }
-        if (restoredAny) this.index.rebuild(details);
+        if (restoredAny) {
+          details = await this.#liveDetails(details);
+          this.index.rebuild(details);
+        }
       }
       this.indexIssue = issues.length > 0 ? issues[0] : null;
       return count;
@@ -203,6 +221,7 @@ export class ShengjiService {
    * offset (>= 0). Returns {total, items}.
    */
   async list(params = {}) {
+    if (this.vaultIssue === 'vault_missing') return { total: 0, items: [] };
     const p = params && typeof params === 'object' ? params : {};
     const q = typeof p.q === 'string' ? p.q : p.q === undefined || p.q === null ? '' : String(p.q);
     const kind = typeof p.kind === 'string' && p.kind.length > 0 ? p.kind : null;
@@ -235,6 +254,7 @@ export class ShengjiService {
    * failure was an index failure, and kick the queue. Returns {count}.
    */
   async rebuildIndex() {
+    if (this.vaultIssue === 'vault_missing') return { count: 0 };
     const count = await this.#reloadIndex({ restore: true });
     await this.queue.kick();
     return { count };

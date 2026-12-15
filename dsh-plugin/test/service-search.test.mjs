@@ -1,13 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
-import { mkdir, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ShengjiService } from '../lib/service.js';
 import { createTextNote } from '../lib/intake.js';
 import {
   makeVaultTree, seedAudioRecord, seedTextRecord, transcriptDoc, analysisDoc,
-  meetingResult, ideaResult, fakeSpeechService, waitUntil,
+  meetingResult, ideaResult, fakeSpeechService, waitUntil, deferred,
 } from './helpers/fixtures.mjs';
 
 const localIso = (h, m = 0, s = 0, ms = 0) => new Date(2026, 11, 15, h, m, s, ms).toISOString();
@@ -337,4 +338,52 @@ test('start rebuilds and recovers when the sqlite file is corrupt', async (t) =>
   t.after(() => service.stop());
   assert.equal(service.indexIssue, null);
   assert.equal((await service.list({ q: '定价' })).total, 1);
+});
+test('missing vault: list/rebuildIndex short-circuit and create no directories', async (t) => {
+  const parent = await mkdtemp(join(tmpdir(), 'shengji-missing-index-'));
+  t.after(() => rm(parent, { recursive: true, force: true }));
+  const vault = join(parent, 'Vault');
+  const service = new ShengjiService({ vaultPath: vault, watch: false });
+  await service.start();
+  assert.equal(service.vaultIssue, 'vault_missing');
+  assert.deepEqual(await service.list(), { total: 0, items: [] });
+  assert.deepEqual(await service.list({ q: '定价' }), { total: 0, items: [] });
+  assert.deepEqual(await service.rebuildIndex(), { count: 0 });
+  assert.equal(existsSync(vault), false);
+  assert.equal(existsSync(join(vault, 'index')), false);
+  assert.equal(existsSync(join(vault, 'index', 'shengji.sqlite')), false);
+  await service.stop();
+  assert.equal(existsSync(vault), false);
+});
+
+test('in-flight reconcile does not resurrect a record deleted after its snapshot', async (t) => {
+  const vault = await makeVaultTree(t);
+  await seedIndexable(vault, {
+    id: ID_A, createdAt: localIso(12), title: '定价会', tags: ['定价'],
+    segments: SEGMENTS, analysisResult: meetingResult(),
+  });
+  const service = new ShengjiService({ vaultPath: vault, watch: false });
+  await service.start();
+  t.after(() => service.stop());
+  assert.equal((await service.list({})).total, 1);
+
+  const originalAllDetails = service.store.allDetails.bind(service.store);
+  const snapshotReady = deferred();
+  const gate = deferred();
+  service.store.allDetails = async () => {
+    const details = await originalAllDetails();
+    snapshotReady.resolve();
+    await gate.promise;
+    return details;
+  };
+
+  const pending = service.reconcileNow();
+  await snapshotReady.promise;
+  assert.equal(await service.store.delete(ID_A), true);
+  service.index.remove(ID_A);
+  assert.equal(service.index.query({}).total, 0);
+  gate.resolve();
+  await pending;
+  assert.equal(service.index.query({}).total, 0);
+  assert.equal((await service.list({})).total, 0);
 });

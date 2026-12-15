@@ -6,9 +6,10 @@
  * FTS tokenizer, no SQL concatenation, no user-supplied regular
  * expressions). The index can always be rebuilt from library/ + derived/.
  */
-import { existsSync, mkdirSync, unlinkSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, statSync, unlinkSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { ShengjiError } from './errors.js';
 
 /** UI state groups for the list status filter. */
 export const STATUS_GROUPS = {
@@ -311,9 +312,23 @@ export class SearchIndex {
   /** Open (or create) the index database and ensure its schema exists. */
   open() {
     if (this.#db !== null) return this;
+    // Never create the Vault (or its ancestors) from the index layer: only
+    // an existing Vault may gain the index/ subdirectory and the sqlite file.
+    let vaultInfo = null;
+    try {
+      vaultInfo = statSync(this.vaultPath);
+    } catch (error) {
+      if (!error || (error.code !== 'ENOENT' && error.code !== 'ENOTDIR')) throw error;
+    }
+    if (vaultInfo === null || !vaultInfo.isDirectory()) {
+      throw new ShengjiError('VAULT_MISSING', `Vault not found: ${this.vaultPath}`, 503);
+    }
     mkdirSync(dirname(this.dbPath), { recursive: true, mode: 0o700 });
     const db = new DatabaseSync(this.dbPath);
     try {
+      // The index holds transcript/notes text: always enforce 0600, also for
+      // a pre-existing file whose mode is wider.
+      chmodSync(this.dbPath, 0o600);
       db.exec(SCHEMA_SQL);
     } catch (error) {
       try { db.close(); } catch {}

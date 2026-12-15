@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
-import { mkdir, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
   SearchIndex, STATUS_GROUPS, buildDocuments, normalizeSearch,
@@ -340,4 +340,34 @@ test('STATUS_GROUPS matches the UI state grouping contract exactly', () => {
     ready: ['ready'],
     attention: ['needs_setup', 'failed'],
   });
+});
+test('sqlite index file is chmodded to 0600 on open (new and pre-existing wider modes)', async (t) => {
+  const vault = await makeVaultTree(t);
+  const { A } = defaultDetails();
+  const dbPath = join(vault, 'index', 'shengji.sqlite');
+  const index = new SearchIndex(vault);
+  index.open();
+  index.rebuild([A]);
+  assert.equal((await stat(dbPath)).mode & 0o777, 0o600);
+
+  index.close();
+  await chmod(dbPath, 0o644);
+  assert.equal((await stat(dbPath)).mode & 0o777, 0o644);
+  const reopened = new SearchIndex(vault);
+  reopened.open();
+  assert.equal((await stat(dbPath)).mode & 0o777, 0o600);
+  assert.equal(reopened.query({ query: '定价' }).total, 1);
+  reopened.close();
+});
+
+test('open on a missing vault throws and never creates the Vault or index directories', async (t) => {
+  const vault = await makeVaultTree(t);
+  await rm(vault, { recursive: true, force: true });
+  const index = new SearchIndex(vault);
+  assert.throws(() => index.open(), (error) => Boolean(error) && error.code === 'VAULT_MISSING');
+  assert.equal(existsSync(vault), false);
+  assert.equal(existsSync(join(vault, 'index')), false);
+  assert.throws(() => index.query({}), (error) => Boolean(error) && error.code === 'VAULT_MISSING');
+  assert.throws(() => index.rebuild([]), (error) => Boolean(error) && error.code === 'VAULT_MISSING');
+  assert.equal(existsSync(vault), false);
 });
