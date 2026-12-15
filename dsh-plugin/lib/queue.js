@@ -1,10 +1,13 @@
 /**
  * ProcessingQueue: process-local single worker state machine (concurrency 1).
  *
- * Jobs are keyed by id + type and deduplicated while queued/active. Every job
- * captures the RecordStore epoch when it starts and passes it to every
- * store.update; a stale epoch (delete) or an aborted signal stops further
- * writes. A cancelled job never writes failed/terminal state.
+ * Jobs are keyed by id + type and deduplicated while queued/active; a request
+ * arriving during an active analysis creates a follow-up job with its own key.
+ * Pending intent (analyze vs transcribe, including re-transcription) is kept in
+ * the DSH-owned .state/queue.json so a restart re-enqueues the right work.
+ * Every job captures the RecordStore epoch when it starts and passes it to
+ * every store.update; a stale epoch (delete) or an aborted signal stops
+ * further writes. A cancelled job never writes failed/terminal state.
  */
 import { setTimeout as delay } from 'node:timers/promises';
 import { join } from 'node:path';
@@ -682,7 +685,11 @@ export class ProcessingQueue {
           d.tags = [...newTags];
         }
         d.current.analysis = revision;
-        d.processing = { state: 'ready', error: null };
+        // A queued follow-up (kind change or explicit re-analyze) means this
+        // record is still waiting for its next run, including across a stop.
+        d.processing = this.#hasOtherJob(job)
+          ? { state: 'queued', error: null }
+          : { state: 'ready', error: null };
         return d;
       }, { epoch });
       if (updated === null) return;
