@@ -66,3 +66,15 @@ ELECTRON_RUN_AS_NODE=1 "$DSH_NODE_EXECUTABLE" --test test/*.test.mjs
 当前**未验证**：真实 TCC 麦克风授权/拒绝/重新授权、真实麦克风与外设、真实音频回放、
 真实本机 SenseVoice / 云端语音识别、真实模型解析结果质量、1–2 小时长录音、
 系统休眠/强杀恢复与真实 DSH 浏览器页面中的手动流程。
+
+## Agent skill（供其他 agent 使用）
+
+仓库内的 skill 源文件在 `.agents/skills/shengji/SKILL.md`（name: `shengji`）。它教其他 DSH agent 通过 `voice_notes_search` / `voice_notes_read` 正确检索、引用和区分录音原话与整理摘要。使用前需启用 `shengji-dsh` 插件。
+
+让当前机器的 DSH/Codex agent 自动发现（目录链接可按实际仓库位置调整）：
+
+```bash
+ln -s "$PWD/.agents/skills/shengji" ~/.agents/skills/shengji
+```
+
+之后在新会话或下一轮模型步骤的 skill 目录里会出现 `shengji`。Claude Code 等不读取 DSH 工具的运行时可手动加载该 `SKILL.md`；若工具列表中不存在声记工具，skill 会要求 agent 如实说明不可用。
