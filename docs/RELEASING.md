@@ -17,9 +17,10 @@
 
    ```bash
    cd recorder
+   export PATH="/opt/homebrew/bin:$PATH"   # 本机 gh 安装在 Homebrew 前缀下
    GOTOOLCHAIN=go1.27.3 \
    MYGO_UPDATER_PRIVATE_KEY="$(cat "$HOME/Library/Application Support/Shengji/update-keys/mygo-update.key")" \
-   GH_TOKEN="$(/opt/homebrew/bin/gh auth token)" \
+   GH_TOKEN="$(gh auth token)" \
    go tool mygo build -upload
    ```
 
@@ -40,3 +41,7 @@
 - 更新窗口可勾选「以后自动下载并安装更新」；此后后台找到的更新会直接安装，并在下次启动时生效。
 - 手动入口：`声记` 应用菜单、菜单栏托盘菜单，以及「设置 → 更新 → 检查更新…」。
 - `updates.github` 指向公开仓库 `echoVic/shengji`，不需要额外 token。首次检查以 GitHub 最新正式 release 为准；草稿和预发布不会被自动选择。
+
+## 已验收
+
+2026-12-16：正式发布 `v0.2.0` 后，用启用了同一个更新器的 `0.1.0` 测试构建实际发现 `0.2.0`、下载更新、验证签名并安装；点击重启后，`/Applications/声记.app` 的版本变为 `0.2.0`，Developer ID 签名、公证、Gatekeeper 与 `audio-input` entitlement 检查全部通过。「设置 → 更新 → 检查更新…」的手动入口也已在真机页面确认。
