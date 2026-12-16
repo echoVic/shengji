@@ -22,6 +22,7 @@ func run() {
 	if !requestSingleInstanceLock() {
 		return
 	}
+	useUpdater()
 	app, err := newApplication()
 	if err != nil {
 		log.Fatal("声记: ", err)

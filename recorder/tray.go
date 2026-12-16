@@ -11,6 +11,7 @@ import (
 	"sync"
 
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/plugins/updater"
 
 	"shengji/recorder/internal/control"
 )
@@ -87,6 +88,8 @@ func (a *application) buildTray() {
 		mygo.Separator(),
 		a.trayOpen,
 		a.trayLibrary,
+		mygo.Separator(),
+		updater.MenuItem(),
 		mygo.Separator(),
 		a.trayQuit,
 	})

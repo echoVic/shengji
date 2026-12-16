@@ -9,6 +9,7 @@ import (
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/plugins/permissionflow"
+	"github.com/egoist/mygo/plugins/updater"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
@@ -115,6 +116,12 @@ func (a *application) settingsView() {
 					Label("DSH 录音库地址").
 					OnChange(a.onDSHURLChange)
 				ui.Text("留空时托盘菜单「打开 DSH 录音库」不可用。").Style(mutedStyle)
+				// Signed automatic updates.
+				ui.Text("更新").Style(sectionStyle)
+				ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
+					ui.Button("检查更新…").OnClick(updater.CheckForUpdates)
+					ui.Text("后台每 4 小时检查更新，安装前验证签名。").Style(mutedStyle)
+				})
 			})
 		})
 	})

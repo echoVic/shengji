@@ -52,6 +52,10 @@ GOTOOLCHAIN=go1.27.3 go tool mygo build    # 产物在 recorder/build/
 首次录音会通过系统权限流程申请麦克风权限；未授权时按提示到「系统设置 → 隐私与安全性」开启。
 录音机的麦克风、输出设备、全局快捷键与登录启动设置都在应用「设置」窗口里。
 
+## 自动更新
+
+已安装的签名版会从 [GitHub Releases](https://github.com/echoVic/shengji/releases) 自动更新：启动约 10 秒后首次检查，之后每 4 小时检查一次；有新版本时显示发布说明，并可确认安装或启用后台自动下载安装。更新包由 Ed25519 密钥签名，安装前验证；手动入口在「声记」应用菜单、菜单栏托盘和「设置 → 更新 → 检查更新…」。发布步骤、私钥位置与密钥保管说明见 [docs/RELEASING.md](docs/RELEASING.md)。
+
 ## 安装 DSH 插件
 
 1. 在 DSH 的 **Plugins → Add plugin** 中选择本仓库的 `dsh-plugin/` 目录（绝对路径）。

@@ -2,9 +2,14 @@
   "name": "声记",
   "slug": "shengji-recorder",
   "identifier": "com.shengji.recorder",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "out": "build",
   "icon": "resources/icon.png",
+  "updates": {
+    "github": "echoVic/shengji",
+    "publicKey": "9L4j9RES7q8TuCp6XUJlkYpcWE+lErvQ267dYmtwejI=",
+    "changelog": "../CHANGELOG.md"
+  },
   "macos": {
     "minimumSystemVersion": "13.0",
     "signingIdentity": "Developer ID Application: Zijie Hu (8LH7PFQJ89)",
