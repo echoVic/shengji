@@ -41,6 +41,8 @@ GOTOOLCHAIN=go1.27.3 go tool mygo dev      # 开发运行
 GOTOOLCHAIN=go1.27.3 go tool mygo build    # 产物在 recorder/build/
 ```
 
+发布构建使用 `recorder/mygo.json` 中配置的 Developer ID 证书与 `notarize.keychainProfile`（`clipnest-notary`）。在存有对应证书和公证凭据的本机上，`go tool mygo build` 会自动签名、公证并装订 `.app` 和 `.dmg`；没有这些凭据的机器可用 `GOTOOLCHAIN=go1.27.3 go tool mygo build -sign=- -skip-notarize` 做仅本机可用的临时签名构建。
+
 首次录音会通过系统权限流程申请麦克风权限；未授权时按提示到「系统设置 → 隐私与安全性」开启。
 录音机的麦克风、输出设备、全局快捷键与登录启动设置都在应用「设置」窗口里。
 

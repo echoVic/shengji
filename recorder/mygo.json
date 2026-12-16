@@ -6,6 +6,8 @@
   "out": "build",
   "macos": {
     "minimumSystemVersion": "13.0",
+    "signingIdentity": "Developer ID Application: Zijie Hu (8LH7PFQJ89)",
+    "notarize": { "keychainProfile": "clipnest-notary" },
     "infoPlist": {
       "NSMicrophoneUsageDescription": "声记只在你主动开始录音时使用麦克风，用于录制会议和灵感。"
     }
