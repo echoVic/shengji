@@ -47,6 +47,8 @@ GOTOOLCHAIN=go1.27.3 go tool mygo build    # 产物在 recorder/build/
 
 发布构建使用 `recorder/mygo.json` 中配置的 Developer ID 证书与 `notarize.keychainProfile`（`clipnest-notary`）。在存有对应证书和公证凭据的本机上，`go tool mygo build` 会自动签名、公证并装订 `.app` 和 `.dmg`；没有这些凭据的机器可用 `GOTOOLCHAIN=go1.27.3 go tool mygo build -sign=- -skip-notarize` 做仅本机可用的临时签名构建。
 
+签名构建的 `recorder/entitlements.plist` 必须包含 `com.apple.security.device.audio-input`。在 Hardened Runtime 下缺少这个 entitlement 时，系统不会弹出麦克风授权框，`AVCaptureDevice` 的授权请求会直接返回拒绝。
+
 首次录音会通过系统权限流程申请麦克风权限；未授权时按提示到「系统设置 → 隐私与安全性」开启。
 录音机的麦克风、输出设备、全局快捷键与登录启动设置都在应用「设置」窗口里。
 
@@ -65,13 +67,15 @@ cd dsh-plugin
 ELECTRON_RUN_AS_NODE=1 "$DSH_NODE_EXECUTABLE" --test test/*.test.mjs
 ```
 
-## 已实现 / 未验证
+## 验证状态
 
 自动化测试覆盖 Vault 契约、录音状态机、WAV 分块、收件箱幂等、队列恢复、分析校验、
-搜索、HTTP 路由、插件页面状态与工具参数等。以下真机/真实环境检查仍需手动验收，
-当前**未验证**：真实 TCC 麦克风授权/拒绝/重新授权、真实麦克风与外设、真实音频回放、
-真实本机 SenseVoice / 云端语音识别、真实模型解析结果质量、1–2 小时长录音、
-系统休眠/强杀恢复与真实 DSH 浏览器页面中的手动流程。
+搜索、HTTP 路由、插件页面状态与工具参数等。2026-12-16 完成一轮 macOS 27.2.1 arm64 真机验收，
+详见 [docs/qa-2026-12-16.md](docs/qa-2026-12-16.md)：已验证 Developer ID 签名/公证、真实 TCC 麦克风授权、
+Redmi Buds 4 真机录音、暂停/继续、标记、关窗驻留托盘、DSH 收件箱归档、本地 SenseVoice 模型准备与转写、
+分析、详情编辑与搜索、文字便签、全局快捷键，以及 `voice_notes_search` / `voice_notes_read`。
+仍未覆盖：清晰人声的识别准确率与摘要质量、云端语音识别、1–2 小时长录音、系统休眠/强杀恢复，
+以及其他输入设备。
 
 ## Agent skill（供其他 agent 使用）
 
