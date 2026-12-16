@@ -2,7 +2,7 @@
   "name": "声记",
   "slug": "shengji-recorder",
   "identifier": "com.shengji.recorder",
-  "version": "0.2.1",
+  "version": "0.2.0",
   "out": "build",
   "icon": "resources/icon.png",
   "updates": {
