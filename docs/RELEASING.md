@@ -17,9 +17,10 @@
 
    ```bash
    cd recorder
+   export PATH="/opt/homebrew/bin:$PATH"
    GOTOOLCHAIN=go1.27.3 \
    MYGO_UPDATER_PRIVATE_KEY="$(cat "$HOME/Library/Application Support/Shengji/update-keys/mygo-update.key")" \
-   GH_TOKEN="$(/opt/homebrew/bin/gh auth token)" \
+   GH_TOKEN="$(gh auth token)" \
    go tool mygo build -upload
    ```
 
