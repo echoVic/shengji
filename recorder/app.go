@@ -220,6 +220,7 @@ func (a *application) refresh() {
 		a.sig.snapshot.Set(snap)
 		if err == nil {
 			a.sig.rows.Set(rows)
+			a.ensureSelection()
 		}
 		if snap.Phase != control.PhaseRecording {
 			a.sig.level.Set(-100)

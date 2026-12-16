@@ -78,8 +78,8 @@ func TestMainViewPausedAndPlayback(t *testing.T) {
 			t.Errorf("missing %q in %q", want, tt.Texts())
 		}
 	}
-	if tt.HasText("暂停") {
-		t.Error("paused view should not offer 暂停")
+	if !tt.HasText("已暂停") {
+		t.Error("paused view should show 已暂停")
 	}
 }
 

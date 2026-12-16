@@ -20,10 +20,16 @@ import (
 // appSignals is the shared state the views bind to. Signals belong to the
 // main thread; code on other goroutines writes them through uiUpdate.
 type appSignals struct {
-	snapshot *ui.Signal[control.Snapshot]
-	rows     *ui.Signal[[]history.Row]
-	level    *ui.Signal[float64]
-	notice   *ui.Signal[string]
+	snapshot     *ui.Signal[control.Snapshot]
+	rows         *ui.Signal[[]history.Row]
+	level        *ui.Signal[float64]
+	notice       *ui.Signal[string]
+	manageNotice *ui.Signal[string]
+	query        *ui.Signal[string]
+	filter       *ui.Signal[string]
+	selectedID   *ui.Signal[string]
+	renaming     *ui.Signal[bool]
+	renameText   *ui.Signal[string]
 
 	captureTab *ui.Signal[int]
 	ideaText   *ui.Signal[string]
@@ -58,6 +64,12 @@ func newAppSignals(s settings.Settings) appSignals {
 		rows:             ui.NewSignalFunc([]history.Row(nil), slices.Equal),
 		level:            ui.NewSignal(-100.0),
 		notice:           ui.NewSignal(""),
+		manageNotice:     ui.NewSignal(""),
+		query:            ui.NewSignal(""),
+		filter:           ui.NewSignal("all"),
+		selectedID:       ui.NewSignal(""),
+		renaming:         ui.NewSignal(false),
+		renameText:       ui.NewSignal(""),
 		captureTab:       ui.NewSignal(0),
 		ideaText:         ui.NewSignal(""),
 		noteText:         ui.NewSignal(""),
@@ -139,8 +151,8 @@ func kindLabel(kind vault.Kind) string {
 func (a *application) createWindows() {
 	a.mainWin = mygo.NewWindow(mygo.WindowOptions{
 		Title:   "声记 · 录音机",
-		Width:   400,
-		Height:  560,
+		Width:   960,
+		Height:  680,
 		Content: ui.View(a.mainView),
 	})
 	a.mainWin.OnClose(func(e *mygo.CloseEvent) {
@@ -153,8 +165,8 @@ func (a *application) createWindows() {
 
 	a.settingsWin = mygo.NewWindow(mygo.WindowOptions{
 		Title:   "声记 · 设置",
-		Width:   420,
-		Height:  460,
+		Width:   520,
+		Height:  660,
 		Hidden:  true,
 		Content: ui.View(a.settingsView),
 	})
@@ -228,105 +240,273 @@ func (a *application) openMarkerPanel() {
 
 // ---- main window ----
 
+var (
+	sidebarStyle       = s.Of(s.Width(236), s.Height(s.Fill), s.Padding(20), s.Gap(12), s.Background(s.Palette.Inverse))
+	sidebarSubStyle    = s.Of(s.FontSize(12), s.TextColor(s.Palette.InverseText), s.Opacity(0.68))
+	sidebarButtonStyle = s.Of(s.Width(s.Fill), s.PaddingY(10), s.Radius(10), s.FontWeight(s.Semibold))
+	libraryTitleStyle  = s.Of(s.FontSize(28), s.FontWeight(s.Bold))
+	listRowStyle       = s.Of(s.Width(s.Fill), s.Padding(12), s.Gap(5), s.Radius(12), s.Background(s.Palette.Surface), s.BorderWidth(1), s.BorderColor(s.Palette.Border), s.Hover(s.Background(s.Palette.SurfaceHover)), s.Pressed(s.Background(s.Palette.SurfacePressed)))
+	selectedRowStyle   = s.Of(s.Background(s.Palette.Selection), s.BorderColor(s.Palette.Accent))
+	detailStyle        = s.Of(s.Width(292), s.Height(s.Fill), s.Padding(16), s.Gap(10), s.Radius(14), s.BorderWidth(1), s.BorderColor(s.Palette.Border), s.Background(s.Palette.Surface))
+	heroCardStyle      = s.Of(s.Width(s.Fill), s.Padding(16), s.Gap(10), s.Radius(14), s.Background(s.Palette.Surface), s.BorderWidth(1), s.BorderColor(s.Palette.Border))
+	filterButtonStyle  = s.Of(s.PaddingX(12), s.PaddingY(6), s.Radius(999), s.FontSize(12), s.FontWeight(s.Semibold))
+)
+
 func (a *application) mainView() {
-	ui.Column().Style(mainColumnStyle).Children(func() {
-		ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
-			ui.Text("声记").Style(s.FontSize(20), s.FontWeight(s.Bold))
-			ui.Spacer()
+	ui.Row().Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(s.Palette.Background)).Children(func() {
+		a.sidebarView()
+		a.libraryView()
+	})
+}
+
+func (a *application) sidebarView() {
+	ui.Column().Style(sidebarStyle).Children(func() {
+		ui.Text("声记").Style(s.FontSize(30), s.FontWeight(s.Bold), s.TextColor(s.Palette.InverseText))
+		ui.Text("把声音留下来，把重点找回来。").Style(sidebarSubStyle)
+		ui.Button("开始会议").Style(sidebarButtonStyle, s.Background(s.Palette.Accent), s.Hover(s.Background(s.Palette.AccentHover)), s.TextColor(s.Palette.AccentText)).OnClick(a.startMeeting)
+		ui.Button("记灵感").Style(sidebarButtonStyle, s.Background(s.Palette.Surface), s.TextColor(s.Palette.Text), s.Hover(s.Background(s.Palette.SurfaceHover))).OnClick(a.onIdeaEntry)
+		ui.Text("关闭窗口也会继续录音").Style(sidebarSubStyle)
+		ui.Spacer()
+		ui.Text(func() string { return a.libraryStats() }).Style(s.Of(s.FontSize(13), s.TextColor(s.Palette.InverseText)))
+		ui.Button("设置").Style(sidebarButtonStyle, s.Background(s.Palette.Surface), s.TextColor(s.Palette.Text)).OnClick(a.openSettingsWindow)
+	})
+}
+
+func (a *application) libraryStats() string {
+	rows := a.sig.rows.Get()
+	return fmt.Sprintf("本机录音库 · %d 条记录", len(rows))
+}
+
+func (a *application) librarySummary() string {
+	rows := a.sig.rows.Get()
+	if len(rows) == 0 {
+		return "你的会议、灵感和文字便签都在这里。"
+	}
+	var meetings, ideas int
+	for _, row := range rows {
+		if row.Kind == vault.KindIdea {
+			ideas++
+		} else {
+			meetings++
+		}
+	}
+	return fmt.Sprintf("%d 条录音 · %d 场会议 · %d 条灵感", len(rows), meetings, ideas)
+}
+
+func (a *application) libraryView() {
+	ui.Column().Style(s.Grow(1), s.Height(s.Fill), s.Padding(24), s.Gap(14)).Children(func() {
+		ui.Row().Style(s.Align(s.Center), s.Gap(12)).Children(func() {
+			ui.Column().Style(s.Grow(1), s.Gap(3)).Children(func() {
+				ui.Text("录音库").Style(libraryTitleStyle)
+				ui.Text(func() string { return a.librarySummary() }).Style(mutedStyle)
+			})
 			ui.Button("设置").OnClick(a.openSettingsWindow)
 		})
-		ui.Row().Style(s.Gap(8)).Children(func() {
-			ui.PrimaryButton("记灵感").OnClick(a.onIdeaEntry)
-			ui.PrimaryButton("开始会议").OnClick(a.startMeeting)
+		ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
+			ui.TextInput(a.sig.query).Placeholder("搜索标题、类型或状态…").Label("搜索录音").Style(s.Grow(1), s.MaxWidth(360))
+			for _, f := range []struct{ label, value string }{{"全部", "all"}, {"会议", "meeting"}, {"灵感", "idea"}, {"有问题", "issue"}} {
+				label, value := f.label, f.value
+				ui.Button(label).Style(filterButtonStyle, s.When(func() bool { return a.sig.filter.Get() == value }, s.Background(s.Palette.Accent), s.TextColor(s.Palette.AccentText)), s.When(func() bool { return a.sig.filter.Get() != value }, s.Background(s.Palette.Surface), s.TextColor(s.Palette.TextMuted))).OnClick(func() { a.sig.filter.Set(value); a.ensureSelection() })
+			}
 		})
-		ui.Show(func() bool { return a.sig.notice.Get() != "" }, func() {
-			ui.Text(a.sig.notice).Style(s.FontSize(12), s.TextColor(s.Palette.Danger))
-		})
-		ui.Show(func() bool { return a.sig.snapshot.Get().Phase == control.PhaseIdle }, func() {
-			ui.Text("还没有开始录音。点「开始会议」录下会议，或点「记灵感」随手记一条。").Style(mutedStyle)
-		})
-		ui.Show(func() bool { return a.sig.snapshot.Get().Phase != control.PhaseIdle }, func() {
-			a.activeControls()
-		})
+		ui.Show(func() bool { return a.sig.notice.Get() != "" }, func() { ui.Text(a.sig.notice).Style(s.FontSize(12), s.TextColor(s.Palette.Danger)) })
+		ui.Show(func() bool { return a.sig.manageNotice.Get() != "" }, func() { ui.Text(a.sig.manageNotice).Style(s.FontSize(12), s.TextColor(s.Palette.Accent)) })
+		ui.Show(func() bool { return a.sig.snapshot.Get().Phase != control.PhaseIdle }, func() { a.activeControls() })
 		ui.Show(a.sig.playing, func() { a.playbackBar() })
 		ui.Show(func() bool { return a.sig.textBody.Get() != "" }, func() { a.textPanel() })
-		ui.Divider()
-		ui.Text("最近").Style(sectionStyle)
-		ui.Show(func() bool { return len(a.sig.rows.Get()) == 0 }, func() {
-			ui.Text("还没有录音").Style(mutedStyle)
-		})
-		ui.ScrollView().Style(s.Grow(1)).Children(func() {
-			ui.Column().Style(s.Gap(6), s.Width(s.Fill)).Children(func() {
-				ui.For(a.sig.rows, func(r history.Row) string { return r.ID }, func(r history.Row) {
-					a.recentRow(r)
+		ui.Row().Style(s.Grow(1), s.Gap(16), s.Align(s.Start)).Children(func() {
+			ui.Column().Style(s.Grow(1), s.Height(s.Fill), s.Gap(10)).Children(func() {
+				ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
+					ui.Text("最近").Style(sectionStyle)
+					ui.Text(func() string { return fmt.Sprintf("显示 %d 条", a.visibleCount()) }).Style(mutedStyle)
+				})
+				ui.Show(func() bool { return len(a.sig.rows.Get()) == 0 }, func() {
+					ui.Column().Style(s.Padding(24), s.Gap(6), s.Radius(14), s.Background(s.Palette.Surface), s.BorderWidth(1), s.BorderColor(s.Palette.Border)).Children(func() {
+						ui.Text("还没有录音").Style(s.FontSize(16), s.FontWeight(s.Semibold))
+						ui.Text("从左侧「开始会议」录下一段会议，或用「记灵感」随手记一条。").Style(mutedStyle)
+					})
+				})
+				ui.Show(func() bool { return len(a.sig.rows.Get()) > 0 && a.visibleCount() == 0 }, func() {
+					ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
+						ui.Text("没有符合条件的录音").Style(mutedStyle)
+						ui.Button("清除筛选").OnClick(func() { a.sig.query.Set(""); a.sig.filter.Set("all"); a.ensureSelection() })
+					})
+				})
+				ui.ScrollView().Style(s.Grow(1)).Children(func() {
+					ui.Column().Style(s.Gap(8), s.Width(s.Fill)).Children(func() {
+						ui.For(a.sig.rows, func(r history.Row) string { return r.ID }, func(r history.Row) {
+							ui.Show(func() bool { return a.rowMatches(r) }, func() { a.recentRow(r) })
+						})
+					})
 				})
 			})
+			a.detailPanel()
 		})
 	})
 }
 
 func (a *application) activeControls() {
 	snap := a.sig.snapshot
-	ui.Column().Style(cardStyle).Children(func() {
-		ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
-			ui.Text(func() string { return kindLabel(snap.Get().Kind) }).
-				Style(s.FontSize(16), s.FontWeight(s.Semibold))
-			ui.Spacer()
-			ui.Text(func() string { return hhmmss(snap.Get().ElapsedMs) }).
-				Style(s.FontSize(20), s.FontWeight(s.Bold))
+	ui.Column().Style(heroCardStyle).Children(func() {
+		ui.Row().Style(s.Gap(12), s.Align(s.Center)).Children(func() {
+			ui.Column().Style(s.Grow(1), s.Gap(2)).Children(func() {
+				ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
+					ui.Text(func() string { return kindLabel(snap.Get().Kind) }).Style(s.FontSize(16), s.FontWeight(s.Semibold))
+					ui.Text(func() string {
+						if snap.Get().Phase == control.PhasePaused {
+							return "已暂停"
+						}
+						return "正在录音"
+					}).Style(mutedStyle)
+				})
+				ui.Text(func() string { return "麦克风：" + snap.Get().Device.Name }).Style(mutedStyle)
+			})
+			ui.Text(func() string { return hhmmss(snap.Get().ElapsedMs) }).Style(s.FontSize(30), s.FontWeight(s.Bold))
 		})
 		ui.Meter(a.sig.level, -60, 0, nil).Label("输入电平")
-		ui.Text(func() string { return "麦克风：" + snap.Get().Device.Name }).Style(mutedStyle)
 		ui.Row().Style(s.Gap(8), s.Wrap(true)).Children(func() {
-			ui.Show(func() bool { return snap.Get().Phase == control.PhaseRecording }, func() {
-				ui.Button("暂停").OnClick(func() { go a.pauseResume() })
-			})
-			ui.Show(func() bool { return snap.Get().Phase == control.PhasePaused }, func() {
-				ui.Button("继续").OnClick(func() { go a.pauseResume() })
-			})
+			ui.PrimaryButton("结束并保存").OnClick(func() { go a.finish() })
+			ui.Show(func() bool { return snap.Get().Phase == control.PhaseRecording }, func() { ui.Button("暂停").OnClick(func() { go a.pauseResume() }) })
+			ui.Show(func() bool { return snap.Get().Phase == control.PhasePaused }, func() { ui.Button("继续").OnClick(func() { go a.pauseResume() }) })
 			ui.Button("标重点").OnClick(a.openMarkerPanel)
-			ui.Button("结束并保存").OnClick(func() { go a.finish() })
-			ui.Button("取消本次录音").OnClick(func() { go a.confirmCancel() })
+		})
+		ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
+			ui.Text("关闭窗口不会中断录音；计时和继续录音都在菜单栏。").Style(mutedStyle)
+			ui.Spacer()
+			ui.Button("取消本次录音").Style(s.TextColor(s.Palette.Danger)).OnClick(func() { go a.confirmCancel() })
 		})
 	})
 }
 
 func (a *application) recentRow(row history.Row) {
-	ui.Column().Style(recentRowStyle).Role(ui.RoleButton).OnClick(func() {
-		a.onRowClick(row)
-	}).Children(func() {
-		ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
-			ui.Text(row.CreatedAt.Local().Format("15:04")).Style(mutedStyle)
-			ui.Text(row.Title).Style(s.FontSize(13), s.Grow(1), s.SingleLine(true))
-			ui.Text(history.StatusLabel(row.Status)).Style(mutedStyle)
+	ui.Column().Style(listRowStyle, s.When(func() bool { return a.sig.selectedID.Get() == row.ID }, selectedRowStyle)).Role(ui.RoleButton).OnClick(func() { a.selectRow(row) }).Children(func() {
+		ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
+			ui.Text(kindLabel(row.Kind)).Style(s.FontSize(11), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Accent))
+			ui.Text(row.Title).Style(s.FontSize(15), s.FontWeight(s.Semibold), s.Grow(1), s.SingleLine(true))
+			ui.Text(history.StatusLabel(row.Status)).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+		})
+		ui.Row().Style(s.Gap(8)).Children(func() {
+			ui.Text(row.CreatedAt.Local().Format("01月02日 15:04")).Style(mutedStyle)
+			ui.Show(func() bool { return durationText(row.DurationMs) != "" }, func() { ui.Text(durationText(row.DurationMs)).Style(mutedStyle) })
+			ui.Show(func() bool { return row.Recovered }, func() { ui.Text("已恢复").Style(mutedStyle) })
+		})
+	})
+}
+
+func durationText(ms int64) string {
+	if ms <= 0 {
+		return ""
+	}
+	if ms >= 3600000 {
+		return hhmmss(ms)
+	}
+	return mmss(ms)
+}
+
+func (a *application) detailPanel() {
+	ui.Column().Style(detailStyle).Children(func() {
+		ui.Text("录音详情").Style(sectionStyle)
+		ui.Text(func() string {
+			r, ok := a.selectedRow()
+			if !ok {
+				return "选择一条录音"
+			}
+			return r.Title
+		}).Style(s.FontSize(18), s.FontWeight(s.Semibold))
+		ui.Text(func() string {
+			r, ok := a.selectedRow()
+			if !ok {
+				return "从左侧选择一条，查看详情并重命名或删除。"
+			}
+			return kindLabel(r.Kind) + " · " + r.CreatedAt.Local().Format("2006年1月2日 15:04")
+		}).Style(mutedStyle)
+		ui.Show(func() bool { _, ok := a.selectedRow(); return ok }, func() {
+			ui.Text(func() string {
+				r, ok := a.selectedRow()
+				if !ok {
+					return ""
+				}
+				d := durationText(r.DurationMs)
+				if d != "" {
+					d = " · " + d
+				}
+				return history.StatusLabel(r.Status) + d
+			}).Style(mutedStyle)
+			ui.Divider()
+			ui.Show(func() bool { r, ok := a.selectedRow(); return ok && r.InputType == vault.InputAudio }, func() {
+				ui.PrimaryButton("播放录音").OnClick(func() {
+					if r, ok := a.selectedRow(); ok {
+						a.playRow(r)
+					}
+				})
+			})
+			ui.Show(func() bool { r, ok := a.selectedRow(); return ok && r.InputType == vault.InputText }, func() {
+				ui.PrimaryButton("查看正文").OnClick(func() {
+					if r, ok := a.selectedRow(); ok {
+						a.showRowText(r)
+					}
+				})
+			})
+			ui.Show(func() bool { r, ok := a.selectedRow(); return ok && r.Source != history.SourceSession }, func() {
+				ui.Row().Style(s.Gap(8), s.Wrap(true)).Children(func() {
+					ui.Button("重命名").OnClick(func() {
+						if r, ok := a.selectedRow(); ok {
+							a.sig.renameText.Set(r.Title)
+							a.sig.renaming.Set(true)
+						}
+					})
+					ui.Button("删除…").Style(s.TextColor(s.Palette.Danger)).OnClick(func() {
+						if r, ok := a.selectedRow(); ok {
+							go a.confirmDelete(r)
+						}
+					})
+				})
+				ui.Button("在访达中显示").Style(s.Width(s.Fill)).OnClick(func() {
+					if r, ok := a.selectedRow(); ok {
+						if dir, ok := a.rowDir(r); ok {
+							mygo.Shell.ShowItemInFolder(dir)
+						}
+					}
+				})
+				ui.Show(a.sig.renaming, func() {
+					ui.TextInput(a.sig.renameText).Placeholder("输入新的标题").Label("录音标题")
+					ui.Row().Style(s.Gap(8)).Children(func() {
+						ui.PrimaryButton("保存").OnClick(func() {
+							if r, ok := a.selectedRow(); ok {
+								title := a.sig.renameText.Peek()
+								go a.saveRename(r, title)
+							}
+						})
+						ui.Button("取消").OnClick(func() { a.sig.renaming.Set(false) })
+					})
+				})
+				ui.Text("重命名和删除会同步到 DSH 录音库。").Style(mutedStyle)
+			})
+			ui.Show(func() bool { r, ok := a.selectedRow(); return ok && r.Source == history.SourceSession }, func() { ui.Text("正在录制的会话，结束或取消后可以管理。").Style(mutedStyle) })
+		})
+		ui.Show(func() bool { _, ok := a.selectedRow(); return !ok }, func() {
+			ui.Text("搜索、筛选或点击一条记录后，这里会显示它的详情与管理按钮。").Style(mutedStyle)
 		})
 	})
 }
 
 func (a *application) playbackBar() {
-	ui.Column().Style(cardStyle).Children(func() {
+	ui.Column().Style(heroCardStyle).Children(func() {
 		ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
 			ui.Text("正在播放").Style(mutedStyle)
-			ui.Text(a.sig.playingTitle).
-				Style(s.FontSize(13), s.FontWeight(s.Semibold), s.Grow(1), s.SingleLine(true))
+			ui.Text(a.sig.playingTitle).Style(s.FontSize(13), s.FontWeight(s.Semibold), s.Grow(1), s.SingleLine(true))
 			ui.Button("停止").OnClick(a.stopPlayback)
 		})
-		ui.Text(func() string {
-			return hhmmss(a.sig.playingPosMs.Get()) + " / " + hhmmss(a.sig.playingDurMs.Get())
-		}).Style(mutedStyle)
+		ui.Text(func() string { return hhmmss(a.sig.playingPosMs.Get()) + " / " + hhmmss(a.sig.playingDurMs.Get()) }).Style(mutedStyle)
 	})
 }
 
 func (a *application) textPanel() {
-	ui.Column().Style(cardStyle).Children(func() {
+	ui.Column().Style(heroCardStyle).Children(func() {
 		ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
 			ui.Text("便签正文").Style(mutedStyle)
-			ui.Text(a.sig.textTitle).
-				Style(s.FontSize(13), s.FontWeight(s.Semibold), s.Grow(1), s.SingleLine(true))
-			ui.Button("关闭正文").OnClick(func() {
-				a.sig.textBody.Set("")
-				a.sig.textTitle.Set("")
-			})
+			ui.Text(a.sig.textTitle).Style(s.FontSize(13), s.FontWeight(s.Semibold), s.Grow(1), s.SingleLine(true))
+			ui.Button("关闭正文").OnClick(func() { a.sig.textBody.Set(""); a.sig.textTitle.Set("") })
 		})
 		ui.Text(a.sig.textBody).Style(s.FontSize(13))
 	})

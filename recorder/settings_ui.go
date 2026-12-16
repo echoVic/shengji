@@ -51,79 +51,75 @@ func (a *application) presentSettingsWindow() {
 }
 
 func (a *application) settingsView() {
-	ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Padding(16), s.Gap(10)).Children(func() {
-		ui.Text("声记 · 设置").Style(s.FontSize(18), s.FontWeight(s.Bold))
-		ui.Show(func() bool { return a.sig.settingsNotice.Get() != "" }, func() {
-			ui.Text(a.sig.settingsNotice).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+	ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Padding(24), s.Gap(12), s.Background(s.Palette.Background)).Children(func() {
+		ui.Row().Style(s.Align(s.Center), s.Gap(12)).Children(func() {
+			ui.Column().Style(s.Grow(1), s.Gap(2)).Children(func() {
+				ui.Text("设置").Style(s.FontSize(24), s.FontWeight(s.Bold))
+				ui.Text("声音、快捷键与更新方式").Style(mutedStyle)
+			})
+			ui.Button("关闭").OnClick(func() { a.settingsWin.Hide() })
 		})
+		ui.Show(func() bool { return a.sig.settingsNotice.Get() != "" }, func() { ui.Text(a.sig.settingsNotice).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted)) })
 		ui.ScrollView().Style(s.Grow(1)).Children(func() {
 			ui.Column().Style(s.Gap(12), s.Width(s.Fill)).Children(func() {
-				// Input device.
-				ui.Text("输入设备").Style(sectionStyle)
-				ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
-					ui.SelectNamed(a.sig.deviceID, a.sig.deviceIDs, a.deviceLabel).
-						Style(s.Grow(1)).
-						Label("输入设备").
-						Disabled(func() bool { return a.sig.snapshot.Get().Phase != control.PhaseIdle }).
-						OnChange(a.onDeviceChange)
-					ui.Button("刷新设备").OnClick(a.refreshDevices)
-				})
-
-				// Global hotkeys.
-				ui.Text("快捷键").Style(sectionStyle)
-				a.hotkeyField("记灵感", a.sig.hotkeyIdea)
-				a.hotkeyField("开始或结束会议", a.sig.hotkeyToggle)
-				a.hotkeyField("标重点", a.sig.hotkeyMarker)
-				ui.Button("保存快捷键").OnClick(a.saveHotkeys)
-				ui.Show(func() bool { return a.sig.hotkeyErrors.Get() != "" }, func() {
-					ui.Text(a.sig.hotkeyErrors).Style(s.FontSize(12), s.TextColor(s.Palette.Danger))
-				})
-
-				// Launch at login.
-				ui.Checkbox(a.sig.openAtLogin, "登录时自动启动").OnChange(a.onOpenAtLoginChange)
-
-				// Chunk length.
-				ui.Text("分块长度（秒）").Style(sectionStyle)
-				ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
-					ui.Select(a.sig.chunkSeconds, chunkLengthOptions).
-						Label("分块长度（秒）").
-						OnChange(a.onChunkSecondsChange)
-					ui.Text("15–60 秒，默认 30 秒；仅空闲时可改。").Style(mutedStyle)
-				})
-
-				// Microphone permission.
-				ui.Text("麦克风权限").Style(sectionStyle)
-				ui.Text(a.sig.permissionStatus).Style(mutedStyle)
-				ui.Row().Style(s.Gap(8)).Children(func() {
-					ui.Button("请求权限").OnClick(func() { go a.requestPermissionFromSettings() })
-					ui.Button("打开系统设置").OnClick(func() {
-						go func() {
-							if err := openPermissionSettings(permissionflow.Microphone); err != nil {
-								a.setNotice("无法打开系统设置：" + err.Error())
-							}
-						}()
+				settingsCard("录音输入", func() {
+					ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
+						ui.Text("输入设备").Style(s.Width(90), mutedStyle)
+						ui.SelectNamed(a.sig.deviceID, a.sig.deviceIDs, a.deviceLabel).Style(s.Grow(1)).Label("输入设备").Disabled(func() bool { return a.sig.snapshot.Get().Phase != control.PhaseIdle }).OnChange(a.onDeviceChange)
+						ui.Button("刷新设备").OnClick(a.refreshDevices)
+					})
+					ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
+						ui.Text("分块长度（秒）").Style(s.Width(90), mutedStyle)
+						ui.Select(a.sig.chunkSeconds, chunkLengthOptions).Label("分块长度（秒）").OnChange(a.onChunkSecondsChange)
+						ui.Text("15–60 秒；仅空闲时可改").Style(mutedStyle)
 					})
 				})
-
-				// Read-only vault location.
-				ui.Text("录音库位置（只读）").Style(sectionStyle)
-				ui.Text(a.root).Style(mutedStyle)
-
-				// Optional DSH library address.
-				ui.Text("DSH 录音库地址").Style(sectionStyle)
-				ui.TextInput(a.sig.dshURL).
-					Placeholder("留空则不启用「打开 DSH 录音库」").
-					Label("DSH 录音库地址").
-					OnChange(a.onDSHURLChange)
-				ui.Text("留空时托盘菜单「打开 DSH 录音库」不可用。").Style(mutedStyle)
-				// Signed automatic updates.
-				ui.Text("更新").Style(sectionStyle)
-				ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
-					ui.Button("检查更新…").OnClick(updater.CheckForUpdates)
-					ui.Text("后台每 4 小时检查更新，安装前验证签名。").Style(mutedStyle)
+				settingsCard("快捷键", func() {
+					a.hotkeyField("记灵感", a.sig.hotkeyIdea)
+					a.hotkeyField("开始或结束会议", a.sig.hotkeyToggle)
+					a.hotkeyField("标重点", a.sig.hotkeyMarker)
+					ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
+						ui.Button("保存快捷键").OnClick(a.saveHotkeys)
+						ui.Show(func() bool { return a.sig.hotkeyErrors.Get() != "" }, func() { ui.Text(a.sig.hotkeyErrors).Style(s.FontSize(12), s.TextColor(s.Palette.Danger)) })
+					})
+				})
+				settingsCard("启动与权限", func() {
+					ui.Checkbox(a.sig.openAtLogin, "登录时自动启动").OnChange(a.onOpenAtLoginChange)
+					ui.Text("麦克风权限").Style(mutedStyle)
+					ui.Text(a.sig.permissionStatus).Style(mutedStyle)
+					ui.Row().Style(s.Gap(8)).Children(func() {
+						ui.Button("请求权限").OnClick(func() { go a.requestPermissionFromSettings() })
+						ui.Button("打开系统设置").OnClick(func() {
+							go func() {
+								if err := openPermissionSettings(permissionflow.Microphone); err != nil {
+									a.setNotice("无法打开系统设置：" + err.Error())
+								}
+							}()
+						})
+					})
+				})
+				settingsCard("更新", func() {
+					ui.Row().Style(s.Gap(8), s.Align(s.Center)).Children(func() {
+						ui.Button("检查更新…").OnClick(updater.CheckForUpdates)
+						ui.Text("后台每 4 小时检查更新，安装前验证签名。").Style(mutedStyle)
+					})
+				})
+				settingsCard("录音库", func() {
+					ui.Text("录音库位置（只读）").Style(mutedStyle)
+					ui.Text(a.root).Style(s.FontSize(12), s.TextColor(s.Palette.Text))
+					ui.Text("DSH 录音库地址").Style(mutedStyle)
+					ui.TextInput(a.sig.dshURL).Placeholder("留空则不启用「打开 DSH 录音库」").Label("DSH 录音库地址").OnChange(a.onDSHURLChange)
+					ui.Text("留空时托盘菜单「打开 DSH 录音库」不可用。").Style(mutedStyle)
 				})
 			})
 		})
+	})
+}
+
+func settingsCard(title string, build func()) {
+	ui.Column().Style(s.Width(s.Fill), s.Padding(14), s.Gap(8), s.Radius(12), s.Background(s.Palette.Surface), s.BorderWidth(1), s.BorderColor(s.Palette.Border)).Children(func() {
+		ui.Text(title).Style(sectionStyle)
+		build()
 	})
 }
 
