@@ -4,6 +4,7 @@
   "identifier": "com.shengji.recorder",
   "version": "0.1.0",
   "out": "build",
+  "icon": "resources/icon.png",
   "macos": {
     "minimumSystemVersion": "13.0",
     "signingIdentity": "Developer ID Application: Zijie Hu (8LH7PFQJ89)",

@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/logo.png" width="168" alt="声记 logo">
+</p>
+
 # 声记（Shengji）
 
 声记是一套本地优先的会议 / 灵感录音库：macOS 原生录音机负责采集并写入本地 Vault，
@@ -9,8 +13,8 @@ DeepSeek Harness（DSH）插件负责接收、转写、整理、检索与管理�
 - `dsh-plugin/` — DSH 插件 `shengji-dsh`（纯 ESM、无构建步骤）：收件箱归档、处理队列、
   SQLite 搜索索引、库页面、详情播放与 agent 只读工具。
 - `contracts/fixtures/` — 冻结的 v1 数据契约样例（manifest / library）。
-- `docs/` — 设计与实施计划。
-- `.superpowers/` — 内部实现/评审记录（不参与发布）。
+- `docs/` — 设计、实施计划与 `docs/logo.png`（应用与 README 的声记 logo；app 图标源文件为 `recorder/resources/icon.png`）。
+- `.agents/skills/shengji/` — 给其他 agent 使用的声记 skill。
 
 ## 数据流与 Vault
 
