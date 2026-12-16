@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"image"
 	"image/png"
 	"os"
 	"path/filepath"
@@ -430,7 +431,29 @@ func TestTrayIconsAndTimers(t *testing.T) {
 		if name == "idle" && (r != 0 || g != 0 || bl != 0) {
 			t.Fatalf("idle icon is not black: %02x%02x%02x", r>>8, g>>8, bl>>8)
 		}
+		if name == "idle" {
+			if got := trayInkRuns(img, 16); got != 5 {
+				t.Fatalf("tray icon middle row has %d bars, want 5", got)
+			}
+			if got := trayInkRuns(img, 4); got != 1 {
+				t.Fatalf("tray icon top row has %d bars, want only the center bar", got)
+			}
+		}
 	}
+}
+
+// trayInkRuns counts separate inked segments on one scanline of a tray icon.
+func trayInkRuns(img image.Image, y int) int {
+	runs, inked := 0, false
+	for x := img.Bounds().Min.X; x < img.Bounds().Max.X; x++ {
+		_, _, _, a := img.At(x, y).RGBA()
+		on := a > 0x8000
+		if on && !inked {
+			runs++
+		}
+		inked = on
+	}
+	return runs
 }
 
 func TestReadRowTextForTextNote(t *testing.T) {

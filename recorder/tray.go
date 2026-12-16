@@ -23,37 +23,49 @@ var (
 	trayActivePNG  []byte
 )
 
-// trayIdleIcon is the template black dot macOS tints for the menu bar.
+// The menu bar mark follows the five sound-wave bars of the app icon. It is
+// deliberately all ink and no tile: macOS tints a template image to match the
+// menu bar (the active recording icon stays red).
+var trayBarGeometry = []struct{ x, height, width float64 }{
+	{4.8, 10, 4.2},
+	{10.4, 17, 4.2},
+	{16, 26, 4.2},
+	{21.6, 21, 4.2},
+	{27.2, 13, 4.2},
+}
+
+// trayIdleIcon is the black template waveform macOS tints for the menu bar.
 func trayIdleIcon() []byte {
 	trayIdleOnce.Do(func() {
-		trayIdlePNG = discPNG(color.NRGBA{R: 0, G: 0, B: 0, A: 255}, 4.5)
+		trayIdlePNG = waveformPNG(color.NRGBA{R: 0, G: 0, B: 0, A: 255})
 	})
 	return trayIdlePNG
 }
 
-// trayActiveIcon is the solid #FF3B30 circle shown while recording.
+// trayActiveIcon is the red waveform shown while recording or paused.
 func trayActiveIcon() []byte {
 	trayActiveOnce.Do(func() {
-		trayActivePNG = discPNG(color.NRGBA{R: 0xFF, G: 0x3B, B: 0x30, A: 255}, 8.5)
+		trayActivePNG = waveformPNG(color.NRGBA{R: 0xFF, G: 0x3B, B: 0x30, A: 255})
 	})
 	return trayActivePNG
 }
 
-func discPNG(c color.NRGBA, radius float64) []byte {
-	img := image.NewNRGBA(image.Rect(0, 0, 32, 32))
+// waveformPNG renders a 32x32 retina template image with five rounded bars.
+// The coverage is the signed distance to each capsule, so the bars stay
+// smooth at the 18-point menu bar size without a drawing dependency.
+func waveformPNG(ink color.NRGBA) []byte {
 	const center = 16.0
+	img := image.NewNRGBA(image.Rect(0, 0, 32, 32))
 	for y := 0; y < 32; y++ {
 		for x := 0; x < 32; x++ {
-			dx := float64(x) + 0.5 - center
-			dy := float64(y) + 0.5 - center
-			coverage := radius + 0.5 - math.Sqrt(dx*dx+dy*dy)
-			if coverage <= 0 {
-				continue
+			coverage := 0.0
+			for _, bar := range trayBarGeometry {
+				d := math.Hypot(math.Abs(float64(x)+0.5-bar.x), math.Max(math.Abs(float64(y)+0.5-center)-(bar.height-bar.width)/2, 0)) - bar.width/2
+				coverage = math.Max(coverage, math.Max(0, math.Min(1, 0.5-d)))
 			}
-			if coverage > 1 {
-				coverage = 1
+			if coverage > 0 {
+				img.SetNRGBA(x, y, color.NRGBA{R: ink.R, G: ink.G, B: ink.B, A: uint8(math.Round(coverage * float64(ink.A)))})
 			}
-			img.SetNRGBA(x, y, color.NRGBA{R: c.R, G: c.G, B: c.B, A: uint8(math.Round(coverage * float64(c.A)))})
 		}
 	}
 	var buf bytes.Buffer
